@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "chao-bridge"
+version = "0.1.0"
+description = "Bidirectional Chao transfer bridge for GBA Tiny Chao Garden, Sega Dreamcast VMU, and NGPC Tiny Chao Garden."
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+chao-bridge = "chao_bridge.cli:main"
