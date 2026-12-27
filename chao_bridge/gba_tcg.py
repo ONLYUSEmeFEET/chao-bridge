@@ -19,9 +19,12 @@ Flash layout (64 KiB FLASH_V / FLASH512_V):
 from __future__ import annotations
 
 import dataclasses
+import datetime
 import math
+import os
 import shutil
 import struct
+import tempfile
 from pathlib import Path
 
 from .checksums import crc16_x25
@@ -383,9 +386,38 @@ def clear_gba_chao(sav_bytes: bytes) -> bytes:
     return _write_next_tcg_sector(sav_bytes, active, sec)
 
 
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Atomically write bytes to `path` via temp file + fsync + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def atomic_write_text(path: Path, text: str, encoding: str = "utf-8") -> None:
+    """Atomically write UTF-8 text to `path`."""
+    atomic_write_bytes(path, text.encode(encoding))
+
+
 def backup_file(path: Path) -> Path:
-    """Create a .bak copy next to `path` if it exists."""
-    bak = path.with_suffix(path.suffix + ".bak")
+    """Create a timestamped .bak copy next to `path` if it exists (never clobbers older backups)."""
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    bak = path.with_name(f"{path.name}.{stamp}.bak")
+    counter = 1
+    while bak.exists():
+        bak = path.with_name(f"{path.name}.{stamp}_{counter}.bak")
+        counter += 1
     if path.exists():
         shutil.copy2(path, bak)
     return bak

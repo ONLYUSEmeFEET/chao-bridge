@@ -28,6 +28,7 @@ NGPC_RECORD_SIZE = 256
 NGPC_MAGIC = b"SNDV"
 NGPC_CHAO_MAGIC = b"CHAO"
 NGPC_VERSION_V2 = 2
+NGPC_VERSION_V3 = 3
 NGPC_SAVE_TAG = 0x4A
 NGPC_COMMIT_BYTE = 0x00
 
@@ -64,6 +65,12 @@ def _is_valid_record(rec: bytes) -> bool:
     return crc16_ccitt_ngpc(rec[:0xFC]) == stored_crc
 
 
+def _seq_is_newer(seq: int, best_seq: int) -> bool:
+    """Wrap-aware monotonic sequence check matching tcg_save.c / sn_save_v2.c."""
+    delta = (seq - best_seq) & 0xFFFFFFFF
+    return 0 < delta < 0x80000000
+
+
 def find_latest_ngpc_record(data: bytes) -> NgpcJournalRecord | None:
     """Scan a raw NGPC .ngf or flash dump for the highest-sequence valid SNDV record."""
     best: NgpcJournalRecord | None = None
@@ -79,7 +86,7 @@ def find_latest_ngpc_record(data: bytes) -> NgpcJournalRecord | None:
                 ver = rec[4]
                 rings = struct.unpack_from("<I", rec, 0x18)[0] if ver >= 2 else 0
                 flags = rec[0x20] if (ver >= 2 and rec[0x1C:0x20] == NGPC_CHAO_MAGIC) else 0
-                if best is None or seq > best.save_seq:
+                if best is None or _seq_is_newer(seq, best.save_seq):
                     best = NgpcJournalRecord(
                         offset=pos,
                         version=ver,
@@ -155,15 +162,21 @@ def build_ngpc_record(
     chao: CanonicalChao | None,
     base_record: NgpcJournalRecord | None = None,
     ring_bank: int | None = None,
+    version: int | None = None,
 ) -> bytes:
-    """Build a valid 256-byte v2 NGPC journal record."""
+    """Build a valid 256-byte v2/v3 NGPC journal record, preserving v3 version and story header 0x05..0x17."""
     buf = bytearray(base_record.raw) if base_record is not None else bytearray(b"\xff" * NGPC_RECORD_SIZE)
     if base_record is None:
         for i in range(0x05, 0xF8):
             buf[i] = 0x00
 
     buf[0:4] = NGPC_MAGIC
-    buf[4] = NGPC_VERSION_V2
+    if version is not None:
+        buf[4] = int(version) & 0xFF
+    elif base_record is not None and base_record.version >= NGPC_VERSION_V3:
+        buf[4] = base_record.version
+    else:
+        buf[4] = NGPC_VERSION_V2
     rings = ring_bank if ring_bank is not None else (base_record.ring_bank if base_record else 0)
     struct.pack_into("<I", buf, 0x18, max(0, min(99999, int(rings))))
     buf[0x1C:0x20] = NGPC_CHAO_MAGIC
@@ -245,12 +258,16 @@ def read_ngpc_chao(path: Path) -> tuple[CanonicalChao | None, dict[str, int]]:
     }
 
 
+def _is_blank_bytes(data: bytes | bytearray) -> bool:
+    return all(b in (0x00, 0xFF) for b in data)
+
+
 def write_ngpc_chao(
     path: Path,
     chao: CanonicalChao | None,
     ring_bank: int | None = None,
 ) -> bytes:
-    """Update an existing NGPC flash/save file in place (or create a fresh 256-byte record)."""
+    """Update an existing NGPC flash/save file safely (never clobbers emulator .flash headers)."""
     if path.exists():
         raw = bytearray(path.read_bytes())
         rec = find_latest_ngpc_record(bytes(raw))
@@ -258,7 +275,11 @@ def write_ngpc_chao(
         if rec is not None and rec.offset + NGPC_RECORD_SIZE <= len(raw):
             raw[rec.offset : rec.offset + NGPC_RECORD_SIZE] = new_rec
             return bytes(raw)
-        if len(raw) >= NGPC_RECORD_SIZE:
-            raw[0:NGPC_RECORD_SIZE] = new_rec
-            return bytes(raw)
+        if len(raw) == NGPC_RECORD_SIZE and _is_blank_bytes(raw):
+            return new_rec
+        raise ValueError(
+            f"Refusing to overwrite {path.name}: no valid SNDV journal record found "
+            "(the file may have an emulator .flash header or be uninitialized). "
+            "Save once in-game first before transferring."
+        )
     return build_ngpc_record(chao, base_record=None, ring_bank=ring_bank)

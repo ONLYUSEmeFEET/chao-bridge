@@ -58,8 +58,8 @@ def crc16_ccitt_ngpc(data: bytes | bytearray | memoryview) -> int:
 
 
 def vmi_checksum(vms_resource_stem: str) -> int:
-    """Compute the 32-bit Dreamcast .VMI checksum (first 4 resource bytes XOR 'SEGA')."""
+    """Compute the 32-bit Dreamcast .VMI checksum (first 4 resource bytes AND 'SEGA')."""
     raw = vms_resource_stem.encode("ascii", errors="replace").ljust(4, b"\x00")[:4]
     a = struct.unpack("<I", raw)[0]
     b = struct.unpack("<I", b"SEGA")[0]
-    return (a ^ b) & 0xFFFFFFFF
+    return (a & b) & 0xFFFFFFFF

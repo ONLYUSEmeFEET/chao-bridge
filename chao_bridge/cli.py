@@ -23,7 +23,8 @@ from .dc_chao import (
     read_sa2_alf_slots,
     read_sa2_vm_capsule,
 )
-from .gba_tcg import backup_file, clear_gba_chao, patch_gba_chao, read_gba_chao
+from .devanced import write_devanced_chao
+from .gba_tcg import atomic_write_bytes, backup_file, clear_gba_chao, patch_gba_chao, read_gba_chao
 from .gc_chao import (
     clear_gc_chao_slot,
     detect_gc_variant,
@@ -517,6 +518,9 @@ def load_source_chao(
     raise ValueError(f"Unsupported source format: {kind}")
 
 
+EXPERIMENTAL_TARGETS = frozenset({"dc-sa2-vm", "dc-sa2-alf", "dc-sa1-vm"})
+
+
 def transfer_chao(
     source: Path,
     dest: Path,
@@ -528,9 +532,24 @@ def transfer_chao(
     copy_only: bool = False,
     sidecar_restore: Path | None = None,
     export_vmi_dci_dir: Path | None = None,
+    force: bool = False,
 ) -> list[str]:
     """Execute a full Chao transfer with backups, Move/Copy semantics, and JSON sidecar."""
+    if source.resolve() == dest.resolve():
+        raise ValueError(
+            f"Refusing transfer: source and destination refer to the exact same file ({source})."
+        )
+    if target in EXPERIMENTAL_TARGETS and not force:
+        raise ValueError(
+            f"Target '{target}' is marked EXPERIMENTAL (Dreamcast struct offsets not yet fully sourced). "
+            "Pass --force (or force=True) to proceed at your own risk."
+        )
+
     logs: list[str] = []
+    if target in EXPERIMENTAL_TARGETS:
+        logs.append(
+            f"WARNING: Target '{target}' is EXPERIMENTAL; verify the resulting Dreamcast save in an emulator."
+        )
     chao, src_kind = load_source_chao(source, source_slot=source_slot, source_container=source_container)
     logs.append(f"Loaded source Chao ({src_kind}): {chao.name or '(unnamed)'} [{chao.type_name()}]")
 
@@ -575,27 +594,28 @@ def transfer_chao(
             vmu.save(dest)
             logs.append(f"Injected {vmu_fname} (GAME, 128 blocks) into Flycast VMU: {dest}")
         elif dest.suffix.lower() == ".dci":
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(build_dci(patched_vms, vmu_fname, is_game=True))
+            atomic_write_bytes(dest, build_dci(patched_vms, vmu_fname, is_game=True))
             logs.append(f"Wrote Dreamcast DCI capsule: {dest}")
         else:
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(patched_vms)
+            atomic_write_bytes(dest, patched_vms)
             vmi_path = dest.with_suffix(".VMI")
-            vmi_path.write_bytes(
-                build_vmi(dest.stem, len(patched_vms), vmu_fname, desc, is_game=True)
+            atomic_write_bytes(
+                vmi_path,
+                build_vmi(dest.stem, len(patched_vms), vmu_fname, desc, is_game=True),
             )
             logs.append(f"Wrote Dreamcast VMS + VMI capsule: {dest} & {vmi_path}")
 
         if export_vmi_dci_dir is not None:
             export_vmi_dci_dir.mkdir(parents=True, exist_ok=True)
             stem = "CHAOADV2" if is_sa2 else "CHAOADV1"
-            (export_vmi_dci_dir / f"{stem}.VMS").write_bytes(patched_vms)
-            (export_vmi_dci_dir / f"{stem}.VMI").write_bytes(
-                build_vmi(stem, len(patched_vms), vmu_fname, desc, is_game=True)
+            atomic_write_bytes(export_vmi_dci_dir / f"{stem}.VMS", patched_vms)
+            atomic_write_bytes(
+                export_vmi_dci_dir / f"{stem}.VMI",
+                build_vmi(stem, len(patched_vms), vmu_fname, desc, is_game=True),
             )
-            (export_vmi_dci_dir / f"{stem}.DCI").write_bytes(
-                build_dci(patched_vms, vmu_fname, is_game=True)
+            atomic_write_bytes(
+                export_vmi_dci_dir / f"{stem}.DCI",
+                build_dci(patched_vms, vmu_fname, is_game=True),
             )
             logs.append(f"Exported standalone .VMS/.VMI/.DCI to: {export_vmi_dci_dir}")
 
@@ -628,15 +648,15 @@ def transfer_chao(
                 if is_sa2
                 else patch_sa1_alf_slot(donor_vms, adapted, slot_index=dest_slot)
             )
-            dest.parent.mkdir(parents=True, exist_ok=True)
             if dest.suffix.lower() == ".dci":
-                dest.write_bytes(build_dci(patched_vms, vmu_fname, is_game=False))
+                atomic_write_bytes(dest, build_dci(patched_vms, vmu_fname, is_game=False))
                 logs.append(f"Wrote {vmu_fname} (slot {used_slot}) DCI: {dest}")
             else:
-                dest.write_bytes(patched_vms)
+                atomic_write_bytes(dest, patched_vms)
                 vmi_path = dest.with_suffix(".VMI")
-                vmi_path.write_bytes(
-                    build_vmi(dest.stem, len(patched_vms), vmu_fname, desc, is_game=False)
+                atomic_write_bytes(
+                    vmi_path,
+                    build_vmi(dest.stem, len(patched_vms), vmu_fname, desc, is_game=False),
                 )
                 logs.append(f"Wrote {vmu_fname} (slot {used_slot}) VMS + VMI: {dest}")
 
@@ -645,15 +665,20 @@ def transfer_chao(
         if not donor_path.exists():
             raise ValueError("Target 'gba' requires an existing donor 64 KiB .sav/.srm file.")
         patched_sav = patch_gba_chao(donor_path.read_bytes(), adapted)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(patched_sav)
+        atomic_write_bytes(dest, patched_sav)
         logs.append(f"Wrote GBA Tiny Chao Garden save: {dest} ({len(patched_sav)} bytes)")
 
     elif target == "ngpc":
         patched_ngpc = write_ngpc_chao(dest, adapted)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(patched_ngpc)
+        atomic_write_bytes(dest, patched_ngpc)
         logs.append(f"Wrote NGPC Tiny Chao Garden save: {dest} ({len(patched_ngpc)} bytes)")
+
+    elif target == "devanced":
+        patched_ngpc, dev_warns = write_devanced_chao(dest, adapted)
+        for w in dev_warns:
+            logs.append(f"WARNING: {w}")
+        atomic_write_bytes(dest, patched_ngpc)
+        logs.append(f"Wrote Sonic Devanced NGPC save: {dest} ({len(patched_ngpc)} bytes)")
 
     elif target in ("gc-sa2b", "gc-sadx"):
         donor_path = donor if donor is not None else dest
@@ -662,8 +687,7 @@ def transfer_chao(
         patched_gci, used_slot, variant = patch_gc_chao_slot(
             donor_path.read_bytes(), adapted, slot_index=dest_slot
         )
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(patched_gci)
+        atomic_write_bytes(dest, patched_gci)
         logs.append(f"Wrote GameCube {variant} .gci (slot {used_slot}): {dest} ({len(patched_gci)} bytes)")
 
     else:
@@ -680,7 +704,7 @@ def transfer_chao(
                 logs.append("NOTE: Source is a read-only .sps/.xps snapshot; source file left untouched.")
             else:
                 src_bak = backup_file(source)
-                source.write_bytes(clear_gba_chao(source.read_bytes()))
+                atomic_write_bytes(source, clear_gba_chao(source.read_bytes()))
                 logs.append(f"Authentic Move: cleared source GBA Chao slot (backup at {src_bak}).")
         elif src_kind == "dc-vmu-sa2-alf":
             src_bak = backup_file(source)
@@ -700,14 +724,14 @@ def transfer_chao(
             logs.append(f"Authentic Move: cleared SONICADV_ALF slot {idx} (backup at {src_bak}).")
         elif src_kind == "ngpc":
             src_bak = backup_file(source)
-            source.write_bytes(write_ngpc_chao(source, None))
+            atomic_write_bytes(source, write_ngpc_chao(source, None))
             logs.append(f"Authentic Move: cleared NGPC Chao slot (backup at {src_bak}).")
         elif src_kind in ("gc-sa2b", "gc-sadx"):
             src_bak = backup_file(source)
             raw = source.read_bytes()
             _, slots = read_gc_chao_slots(raw)
             idx = source_slot if source_slot is not None else slots[0][0]
-            source.write_bytes(clear_gc_chao_slot(raw, idx))
+            atomic_write_bytes(source, clear_gc_chao_slot(raw, idx))
             logs.append(f"Authentic Move: cleared GameCube {src_kind} slot {idx} (backup at {src_bak}).")
         else:
             logs.append("NOTE: Source VMU capsule/DCI kept intact (Move clears writable garden saves).")
@@ -730,7 +754,7 @@ def main(argv: list[str] | None = None) -> int:
     p_conv.add_argument("--dest", type=Path, required=True, help="Destination save file or Flycast VMU .bin.")
     p_conv.add_argument(
         "--target",
-        choices=["dc-sa2-vm", "dc-sa2-alf", "dc-sa1-vm", "dc-sa1-alf", "gba", "ngpc", "gc-sa2b", "gc-sadx"],
+        choices=["dc-sa2-vm", "dc-sa2-alf", "dc-sa1-vm", "dc-sa1-alf", "gba", "ngpc", "devanced", "gc-sa2b", "gc-sadx"],
         default="dc-sa2-vm",
         help="Target format (default: dc-sa2-vm Chao Adventure 2 Transporter capsule).",
     )
@@ -740,6 +764,7 @@ def main(argv: list[str] | None = None) -> int:
     p_conv.add_argument("--copy", action="store_true", help="Copy without clearing source Chao slot (default is Move).")
     p_conv.add_argument("--sidecar", type=Path, default=None, help="Optional JSON sidecar to restore dropped traits.")
     p_conv.add_argument("--export-vmi-dci", type=Path, default=None, help="Also export .VMS/.VMI/.DCI to this folder.")
+    p_conv.add_argument("--force", action="store_true", help="Allow experimental targets (Dreamcast SA2/SA1 capsule).")
 
     p_vmu = sub.add_parser("vmu", help="Manage 128 KiB Dreamcast Flycast VMU .bin images.")
     vmu_sub = p_vmu.add_subparsers(dest="vmu_cmd", required=True)
@@ -776,6 +801,7 @@ def main(argv: list[str] | None = None) -> int:
             copy_only=args.copy,
             sidecar_restore=args.sidecar,
             export_vmi_dci_dir=args.export_vmi_dci,
+            force=args.force,
         )
         for line in logs:
             print(line)

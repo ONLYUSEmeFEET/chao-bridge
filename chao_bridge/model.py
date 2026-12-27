@@ -359,6 +359,62 @@ def adapt_for_target(chao: CanonicalChao, target: str) -> tuple[CanonicalChao, C
                 {"color": out.color, "jewel": out.jewel, "shiny": out.shiny, "monotone": out.monotone},
             )
 
+    elif target in ("ngpc", "devanced"):
+        if out.chao_type in (0x17, 0x18, 0x19):
+            report.warn(
+                f"Character Chao ({out.type_name()}) has no dedicated NGPC sprite yet; "
+                "stored in save record and rendered as Neutral Child until character Chao art is added.",
+                "chao_type",
+                out.chao_type,
+            )
+        if out.jewel > 0x0F:
+            report.warn(
+                f"Jewel ID 0x{out.jewel:02X} exceeds NGPC jewel palette table (0..15); clamping to Normal.",
+                "jewel",
+                out.jewel,
+            )
+            out.jewel = 0
+        if out.color > 0x0D:
+            report.warn(
+                f"Color ID 0x{out.color:02X} exceeds NGPC 14-color table; clamping to Normal.",
+                "color",
+                out.color,
+            )
+            out.color = 0
+        if (
+            abs(out.run_power) > 0.05
+            or abs(out.swim_fly) > 0.05
+            or abs(out.magnitude) > 0.05
+            or out.lifespan1 != 2000
+            or out.lifespan2 != 2000
+        ):
+            report.warn(
+                "NGPC 128-byte Chao record does not store evolution axes (run_power/swim_fly/magnitude) "
+                "or lifespan; saved to sidecar.",
+                "evolution_floats",
+                {
+                    "run_power": out.run_power,
+                    "swim_fly": out.swim_fly,
+                    "magnitude": out.magnitude,
+                    "lifespan1": out.lifespan1,
+                    "lifespan2": out.lifespan2,
+                },
+            )
+
+    elif target == "gc-sadx":
+        if out.chao_type in (0x17, 0x18, 0x19):
+            report.warn(
+                f"Character Chao ({out.type_name()}) may require SADX-compatible donor metadata.",
+                "chao_type",
+                out.chao_type,
+            )
+        if out.jewel > 0x0F:
+            report.warn(
+                f"Jewel ID 0x{out.jewel:02X} exceeds standard SADX jewel table.",
+                "jewel",
+                out.jewel,
+            )
+
     return out, report
 
 
@@ -378,7 +434,9 @@ def write_sidecar(
         "dropped_traits": report.dropped_traits,
         "original_chao": chao.to_dict(),
     }
-    sidecar_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    from .gba_tcg import atomic_write_text
+
+    atomic_write_text(sidecar_path, json.dumps(payload, indent=2), encoding="utf-8")
     return sidecar_path
 
 

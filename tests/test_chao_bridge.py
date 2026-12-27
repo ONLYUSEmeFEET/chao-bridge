@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import shutil
+import struct
 import tempfile
 import unittest
 from pathlib import Path
@@ -18,13 +20,28 @@ from chao_bridge.dc_chao import (
     read_sa2_alf_slots,
     read_sa2_vm_capsule,
 )
+from chao_bridge.devanced import inspect_devanced_flash, write_devanced_chao
 from chao_bridge.gba_tcg import read_gba_chao
 from chao_bridge.gc_chao import read_gc_chao_slots, verify_gc_gci_checksum
-from chao_bridge.model import CanonicalChao, decode_sa2_name, encode_sa2_name
-from chao_bridge.ngpc_tcg import build_ngpc_record, read_ngpc_chao
+from chao_bridge.model import CanonicalChao, adapt_for_target, decode_sa2_name, encode_sa2_name
+from chao_bridge.ngpc_tcg import (
+    NGPC_COMMIT_BYTE,
+    NGPC_MAGIC,
+    NGPC_RECORD_SIZE,
+    NGPC_SAVE_TAG,
+    build_ngpc_record,
+    find_latest_ngpc_record,
+    read_ngpc_chao,
+    write_ngpc_chao,
+)
 from chao_bridge.vmu_fs import VmuImage, build_dci, build_vmi, parse_dci
 
-REF_ROOT = Path(r"c:\Users\onlyu\.gemini\antigravity\scratch\sonic-devanced\reference")
+REF_ROOT = Path(
+    os.environ.get(
+        "CHAO_REF_ROOT",
+        r"c:\Users\onlyu\.gemini\antigravity\scratch\sonic-devanced\reference",
+    )
+)
 
 
 class TestCoreCodecs(unittest.TestCase):
@@ -41,8 +58,155 @@ class TestCoreCodecs(unittest.TestCase):
         self.assertEqual(crc16_vmu(b"123456789"), 0x31C3)
         # Standard CRC-16/CCITT-FALSE check vector ("123456789" -> 0x29B1)
         self.assertEqual(crc16_ccitt_ngpc(b"123456789"), 0x29B1)
-        # VMI checksum: "SEGA" XOR "SEGA" == 0
-        self.assertEqual(vmi_checksum("SEGA"), 0)
+        # VMI checksum: first 4 resource bytes AND "SEGA" (verified against real SONICADV.VMI: "SONI" & "SEGA" = "SEFA")
+        self.assertEqual(vmi_checksum("SEGA"), struct.unpack("<I", b"SEGA")[0])
+        self.assertEqual(vmi_checksum("SONICADV"), struct.unpack("<I", b"SEFA")[0])
+
+    def test_ngpc_safety_and_devanced_v1_upgrade(self) -> None:
+        chao = CanonicalChao(name="TAILS", chao_type=0x17, color=2, jewel=3, swim_level=12, origin="GBA_TCG")
+        # Character Chao bound for NGPC / Devanced must emit explicit warning
+        _, rep = adapt_for_target(chao, "devanced")
+        self.assertTrue(any("Character Chao" in w for w in rep.warnings))
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            # 1. Header-safe refusal: uninitialized .flash with emulator header must NOT be overwritten
+            bad_flash = td_path / "uninit.flash"
+            bad_flash.write_bytes(b"\x53\x00\x01\x00" + b"\x00" * 12 + b"\xff" * 512)
+            with self.assertRaises(ValueError):
+                write_ngpc_chao(bad_flash, chao)
+
+            # 2. v1 SNDV record inside emulator-headed .flash upgrades cleanly to v2 preserving main_game bytes
+            v1_rec = bytearray(b"\xff" * NGPC_RECORD_SIZE)
+            v1_rec[0:4] = NGPC_MAGIC
+            v1_rec[4] = 1  # SNDV v1
+            v1_rec[5] = 4  # unlocked_act
+            v1_rec[6] = 0x03  # zone1+2 cleared
+            v1_rec[7] = 0x05  # emeralds_mask
+            struct.pack_into("<I", v1_rec, 0xF8, 0xFFFFFFFF)  # max seq to also test wrap-around!
+            struct.pack_into("<H", v1_rec, 0xFC, crc16_ccitt_ngpc(v1_rec[:0xFC]))
+            v1_rec[0xFE] = NGPC_SAVE_TAG
+            v1_rec[0xFF] = NGPC_COMMIT_BYTE
+
+            emu_hdr = b"\x53\x00\x01\x00\x00\x00\x00\x00\x00\xa0\x3f\x00\x05\x00\x00\x00"
+            dev_flash = td_path / "sonic_devanced.flash"
+            dev_flash.write_bytes(emu_hdr + bytes(v1_rec))
+
+            out_bytes, warns = write_devanced_chao(dev_flash, chao, ring_bank=500)
+            self.assertTrue(any("SNDV v1" in w for w in warns))
+            self.assertEqual(out_bytes[:16], emu_hdr)  # Emulator header preserved!
+            dev_flash.write_bytes(out_bytes)
+            got, meta, _ = inspect_devanced_flash(dev_flash)
+            self.assertIsNotNone(got)
+            assert got is not None
+            self.assertEqual(got.name, "TAILS")
+            self.assertEqual(meta["version"], 2)
+            self.assertEqual(meta["ring_bank"], 500)
+            self.assertEqual(meta["save_seq"], 0)  # wrapped 0xFFFFFFFF -> 0
+            # Main-game bytes 0x05..0x07 preserved
+            rec_after = find_latest_ngpc_record(out_bytes)
+            assert rec_after is not None
+            self.assertEqual(rec_after.raw[5:8], bytes([4, 0x03, 0x05]))
+
+            # 3. source == dest guard
+            with self.assertRaises(ValueError):
+                transfer_chao(source=dev_flash, dest=dev_flash, target="devanced")
+
+            # 4. Experimental Dreamcast target blocked unless force=True
+            with self.assertRaises(ValueError):
+                transfer_chao(source=dev_flash, dest=td_path / "out.bin", target="dc-sa2-vm", force=False)
+
+    def test_devanced_v3_roundtrip_preserves_version_story_header_and_crc(self) -> None:
+        """TD-05: SNDV v3 record preserves rec[4]==3, story bytes 0x05..0x17, garden_local, and valid CRC."""
+        story_hdr = bytes([
+            12,          # 0x05: unlocked_act (Z7 X-Zone)
+            0x7F,        # 0x06: zones cleared
+            0x7F,        # 0x07: emeralds_mask (all 7)
+            0x2D,        # 0x08: control_swap + active_char + difficulty_easy + bgm_off
+            0x00,        # 0x09: reserved
+            42, 0,       # 0x0A..0x0B: best_time_act1
+            63, 0,       # 0x0C..0x0D: best_time_act2
+            77, 0,       # 0x0E..0x0F: best_time_sbz1
+            88, 0,       # 0x10..0x11: best_time_sbz2
+            91, 0,       # 0x12..0x13: best_time_cpz1
+            104, 0,      # 0x14..0x15: best_time_cpz2
+            0xA5, 0x02,  # 0x16..0x17: act_emeralds_mask (u16 LE)
+        ])
+        self.assertEqual(len(story_hdr), 19)
+
+        garden_local = bytes([(i * 7 + 3) & 0xFF for i in range(87)])
+        v3_rec = bytearray(b"\x00" * NGPC_RECORD_SIZE)
+        v3_rec[0:4] = NGPC_MAGIC
+        v3_rec[4] = 3  # SNDV v3
+        v3_rec[0x05:0x18] = story_hdr
+        struct.pack_into("<I", v3_rec, 0x18, 4321)
+        v3_rec[0x1C:0x20] = b"CHAO"
+        v3_rec[0x20] = 0x04  # EGG_PRESENT
+        v3_rec[0xA1:0xF8] = garden_local
+        struct.pack_into("<I", v3_rec, 0xF8, 99)
+        struct.pack_into("<H", v3_rec, 0xFC, crc16_ccitt_ngpc(v3_rec[:0xFC]))
+        v3_rec[0xFE] = NGPC_SAVE_TAG
+        v3_rec[0xFF] = NGPC_COMMIT_BYTE
+
+        chao = CanonicalChao(
+            name="CHEEZ",
+            chao_type=0x02,
+            color=4,
+            happiness=50,
+            belly=85,
+            swim_level=15,
+            fly_level=12,
+            run_level=20,
+            power_level=10,
+            stamina_level=18,
+            origin="GBA_TCG",
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "devanced_v3.flash"
+            emu_hdr = b"\x53\x00\x01\x00" + b"\x00" * 12
+            p.write_bytes(emu_hdr + bytes(v3_rec))
+
+            # Inspect untouched v3 save (no Chao yet, no v1 upgrade warnings)
+            got0, meta0, warns0 = inspect_devanced_flash(p)
+            self.assertIsNone(got0)
+            self.assertEqual(meta0["version"], 3)
+            self.assertEqual(meta0["ring_bank"], 4321)
+            self.assertEqual(warns0, [])
+
+            # Write Chao into v3 save: must preserve rec[4]==3, 0x05..0x17, 0xA1..0xF7, and valid CRC
+            out_bytes, warns1 = write_devanced_chao(p, chao)
+            self.assertEqual(warns1, [])
+            self.assertEqual(out_bytes[:16], emu_hdr)
+            p.write_bytes(out_bytes)
+
+            rec_after = find_latest_ngpc_record(out_bytes)
+            self.assertIsNotNone(rec_after)
+            assert rec_after is not None
+            self.assertEqual(rec_after.version, 3)
+            self.assertEqual(rec_after.raw[4], 3)
+            self.assertEqual(rec_after.raw[0x05:0x18], story_hdr)
+            self.assertEqual(rec_after.raw[0xA1:0xF8], garden_local)
+            self.assertEqual(rec_after.save_seq, 100)
+            self.assertEqual(rec_after.ring_bank, 4321)
+            stored_crc = struct.unpack_from("<H", rec_after.raw, 0xFC)[0]
+            self.assertEqual(stored_crc, crc16_ccitt_ngpc(rec_after.raw[:0xFC]))
+
+            got1, meta1, _ = inspect_devanced_flash(p)
+            self.assertIsNotNone(got1)
+            assert got1 is not None
+            self.assertEqual(got1.name, "CHEEZ")
+            self.assertEqual(got1.swim_level, 15)
+            self.assertEqual(meta1["version"], 3)
+
+            # Remove Chao (authentic move out): must still preserve v3 and story header
+            out_clear, _ = write_devanced_chao(p, None)
+            rec_cleared = find_latest_ngpc_record(out_clear)
+            self.assertIsNotNone(rec_cleared)
+            assert rec_cleared is not None
+            self.assertEqual(rec_cleared.raw[4], 3)
+            self.assertEqual(rec_cleared.raw[0x05:0x18], story_hdr)
+            self.assertEqual(rec_cleared.save_seq, 101)
 
     def test_vmu_filesystem_game_and_data_allocation(self) -> None:
         vmu = VmuImage.create_formatted()
@@ -211,6 +375,7 @@ class TestRealDumpIntegration(unittest.TestCase):
                 target="dc-sa2-vm",
                 donor=donor_cap,
                 export_vmi_dci_dir=export_dir,
+                force=True,
             )
             self.assertTrue(any("Character Chao" in l for l in logs))
             self.assertTrue((export_dir / "CHAOADV2.VMS").exists())
@@ -265,11 +430,13 @@ class TestRealDumpIntegration(unittest.TestCase):
                 target="dc-sa2-vm",
                 donor=cap_dir / "ChaoAdventure2.vms",
                 copy_only=False,  # Authentic Move (default)
+                force=True,
             )
 
-            # Backup exists and still has Two-cut
-            bak = src_srm.with_suffix(".srm.bak")
-            self.assertTrue(bak.exists())
+            # Timestamped backup exists and still has Two-cut
+            baks = sorted(td_path.glob("pinball.srm.*.bak"))
+            self.assertEqual(len(baks), 1)
+            bak = baks[0]
             bak_chao, _ = read_gba_chao(bak)
             self.assertIsNotNone(bak_chao)
             assert bak_chao is not None
@@ -300,6 +467,7 @@ class TestRealDumpIntegration(unittest.TestCase):
                 dest=vmu_b2,
                 target="dc-sa2-alf",
                 copy_only=True,
+                force=True,
             )
             slots = read_sa2_alf_slots(VmuImage.from_file(vmu_b2).extract_file(VMU_NAME_SA2_ALF))
             names = [c.name for _, c in slots]
@@ -376,7 +544,7 @@ class TestRealDumpIntegration(unittest.TestCase):
                 (f_gba,  None, f_ngpc, "ngpc",       None),
             ]
             for src, s_slot, dst, tgt, d_slot in hops:
-                transfer_chao(source=src, dest=dst, target=tgt, source_slot=s_slot, dest_slot=d_slot)
+                transfer_chao(source=src, dest=dst, target=tgt, source_slot=s_slot, dest_slot=d_slot, force=True)
                 if tgt in ("gc-sa2b", "gc-sadx"):
                     self.assertTrue(verify_gc_gci_checksum(dst.read_bytes()))
 

@@ -208,8 +208,9 @@ class VmuImage:
         return bytes(self.buf)
 
     def save(self, path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(self.buf)
+        from .gba_tcg import atomic_write_bytes
+
+        atomic_write_bytes(path, bytes(self.buf))
 
     def _fat_get(self, blk: int) -> int:
         return struct.unpack_from("<H", self.buf, VMU_FAT_BLOCK * VMU_BLOCK_SIZE + blk * 2)[0]
