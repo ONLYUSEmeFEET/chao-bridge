@@ -568,5 +568,63 @@ class TestRealDumpIntegration(unittest.TestCase):
             )
 
 
+class TestT3GoldenVectors(unittest.TestCase):
+    GOLDEN_DIR = Path(__file__).resolve().parents[2] / "spec" / "golden"
+
+    def test_gba_to_sndv_v4_to_gba_byte_exact(self) -> None:
+        from chao_bridge.ngpc_tcg import (
+            NGPC_VERSION_V4,
+            find_latest_ngpc_record,
+            gba_sector_to_sndv_v4,
+            parse_ngpc_record,
+            sndv_v4_to_gba_sector,
+        )
+
+        gba_sec = (self.GOLDEN_DIR / "gba_tcg_sector_child.bin").read_bytes()
+        expected_v4 = (self.GOLDEN_DIR / "sndv_v4_from_gba.bin").read_bytes()
+
+        v4 = gba_sector_to_sndv_v4(gba_sec)
+        self.assertEqual(v4, expected_v4)
+
+        rec = find_latest_ngpc_record(v4)
+        self.assertIsNotNone(rec)
+        assert rec is not None
+        self.assertEqual(rec.version, NGPC_VERSION_V4)
+        self.assertEqual(rec.ring_bank, 500)
+
+        chao = parse_ngpc_record(rec)
+        self.assertIsNotNone(chao)
+        assert chao is not None
+        self.assertEqual(chao.name, "MINAN")
+        self.assertEqual((chao.swim_level, chao.fly_level, chao.run_level, chao.power_level, chao.stamina_level), (5, 3, 8, 4, 6))
+        self.assertEqual((chao.swim_grade, chao.fly_grade, chao.run_grade, chao.power_grade, chao.stamina_grade), (3, 0, 2, 4, 1))
+
+        gba_rt = sndv_v4_to_gba_sector(v4)
+        self.assertEqual(gba_rt, gba_sec)
+
+    def test_sndv_v3_to_v4_migration_preserves_devanced_story(self) -> None:
+        from chao_bridge.ngpc_tcg import NGPC_VERSION_V4, find_latest_ngpc_record, migrate_v3_to_v4, parse_ngpc_record
+
+        v3 = (self.GOLDEN_DIR / "sndv_v3_devanced_story.bin").read_bytes()
+        expected_v4 = (self.GOLDEN_DIR / "sndv_v4_migrated_from_v3.bin").read_bytes()
+
+        migrated = migrate_v3_to_v4(v3)
+        self.assertEqual(migrated, expected_v4)
+        # 0 story-progress loss across bytes 0x05..0x17
+        self.assertEqual(migrated[0x05:0x18], v3[0x05:0x18])
+
+        rec = find_latest_ngpc_record(migrated)
+        self.assertIsNotNone(rec)
+        assert rec is not None
+        self.assertEqual(rec.version, NGPC_VERSION_V4)
+        self.assertEqual(rec.ring_bank, 777)
+
+        chao = parse_ngpc_record(rec)
+        self.assertIsNotNone(chao)
+        assert chao is not None
+        self.assertEqual(chao.name, "TAILS")
+        self.assertEqual(chao.fly_level, 7)
+
+
 if __name__ == "__main__":
     unittest.main()

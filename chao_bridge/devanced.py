@@ -9,6 +9,7 @@ from .ngpc_tcg import (
     NGPC_RECORD_SIZE,
     NGPC_VERSION_V2,
     NGPC_VERSION_V3,
+    NGPC_VERSION_V4,
     build_ngpc_record,
     find_latest_ngpc_record,
     parse_ngpc_record,
