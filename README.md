@@ -1,103 +1,83 @@
 # Chao Bridge
 
-Zero-dependency Python CLI and Tkinter desktop tool for moving Chao and unhatched Eggs between **[Sonic Devanced](https://github.com/ONLYUSEmeFEET/sonic-devanced)** (Neo Geo Pocket Color), **GBA Tiny Chao Garden**, **Sega Dreamcast**, **Nintendo GameCube**, and **PC Steam (SA2/SADX)**.
+Chao Bridge is a free Windows desktop app and Python tool that moves your Chao and unhatched Eggs between classic Sonic games. It works with **[Sonic Devanced](https://github.com/ONLYUSEmeFEET/sonic-devanced)** on Neo Geo Pocket Color, Game Boy Advance Tiny Chao Garden, PC Steam, Nintendo GameCube, and Sega Dreamcast.
 
-## Supported Formats
+*AI Disclosure: Developed with AI assistance from Gemini 4 (Gemini 4 Neon) in Google Antigravity.*
 
-- **Neo Geo Pocket Color - [Sonic Devanced](https://github.com/ONLYUSEmeFEET/sonic-devanced) v1.0:**
-  - Plays on Neo Geo Pocket Color with a full integrated Tiny Chao Garden ([Sonic Devanced Releases](https://github.com/ONLYUSEmeFEET/sonic-devanced/releases)).
-  - **Hybrid `TCG2 + SNDV v4` flash saves:** reads and writes both records atomically in sync while preserving the 19-byte main-game story header (`0x05..0x17`), Chaos Emeralds, OPTION flags, and co-located `SNTA` Time Attack personal bests.
-  - **Emulator save containers:** supports **Ares** 4 MiB `.sav`, **RetroArch Beetle NeoPop / Mednafen** NGF delta `.srm` / `.ngf` / `.flash` (including split 256-byte NGF write blocks and erase replay), and **NgpCraftEmulator** in-place 4 MiB `.ngc` (CS1 Blocks 32-33 at `0x3F8000..0x3FBFFF`; Block 34 `0x3FC000..0x3FFFFF` is never touched).
-  - **Legacy `SNDV v2/v3`:** backwards-compatible read/write support for older Sonic Devanced builds.
-- **GBA Tiny Chao Garden:**
-  - Read and write raw 64 KiB Flash `.sav` and `.srm` files for *Sonic Advance 1* (magic `0x0817`), *Sonic Advance 2*, and *Sonic Pinball Party* (magic `0x1965`), with verified **CRC-16/X-25** (`poly=0x8408`) and 6-sector rotation (`0xA000-0xF000`).
-  - Read-only unwrapping of GameShark / Action Replay `.sps` and `.xps` snapshots.
-- **Nintendo GameCube (`.gci`, `.gcs`, Datel `.sav`, CLI + GUI):**
-  - Read and write *Sonic Adventure 2: Battle* (`SONIC2B__ALF`, 24 Chao slots) and *Sonic Adventure DX* (`SONICADVENTURE_DX_CHAOGARDEN`, 24 Chao slots) with exact Sega `"chao"`/`"hoge"` checksum recalculation.
-  - Dolphin raw Memory Card `.raw` files are not edited directly for safety. Export `SONIC2B__ALF` or `SONICADVENTURE_DX_CHAOGARDEN` using Dolphin -> **Tools -> Memory Card Manager -> Export GCI**.
-- **PC Steam (`*.snc`, `SONIC2B__ALF`, CLI + GUI):**
-  - Read and write *Sonic Adventure DX* (`SonicAdventureChaoGarden.snc`, 51,232 B little-endian, 24 Chao and Egg slots) and *Sonic Adventure 2* (`SONIC2B__ALF`, 65,536 B little-endian, 24 Chao and Egg slots) with exact Sega `"chao"`/`"hoge"` checksum recalculation, multi-drive Steam library + OneDrive Documents auto-discovery, and running-game guards (`Sonic Adventure DX.exe` / `sonic2app.exe`).
-- **Sega Dreamcast:**
-  - **Chao Transporter VMU Capsules (Default, Safest):** `SONIC2____VM` (`ChaoAdventure2.vms`, `0x0A00` little-endian `0x3E8`-byte Chao record) and `SONICADV__VM` (`ChaoAdventure.vms`), injectable directly into 128 KiB Flycast `vmu_save_*.bin` images or exported as standalone `.VMS` + `.VMI` + `.DCI`.
-  - **Direct Garden Saves:** `SONIC2___ALF` (24 x `0x3E8`-byte Chao slots) and `SONICADV_ALF` (24 x `0x200`-byte Chao slots) with automatic VMU header CRC-16/XMODEM recalculation.
-  - When a VMU already has `*_ALF` and lacks space for a 128-block Transporter game, the VMU filesystem automatically relocates fragmented `DATA` files into blocks `128..199` when possible, and the GUI defaults to **Put Directly in Garden**.
+## Supported Games
 
-## Key Features
+- **Neo Geo Pocket Color:** [Sonic Devanced](https://github.com/ONLYUSEmeFEET/sonic-devanced) v1.0 (works with Ares, RetroArch Beetle NeoPop, Mednafen, and NgpCraftEmulator saves).
+- **Game Boy Advance:** *Sonic Advance*, *Sonic Advance 2*, and *Sonic Pinball Party* saves (plus read-only `.sps` and `.xps` snapshots).
+- **PC (Steam):** *Sonic Adventure DX* and *Sonic Adventure 2*.
+- **Nintendo GameCube:** *Sonic Adventure 2: Battle* and *Sonic Adventure DX* (`.gci`, `.gcs`, and Datel `.sav` files).
+- **Sega Dreamcast:** *Sonic Adventure* and *Sonic Adventure 2* (Flycast VMU `.bin` cards, `.vms`, and `.dci` files).
 
-- **Unhatched Eggs:** Read, preview, and transfer unhatched Chao eggs across supported gardens while keeping shell color and extended traits synced.
-- **Full Name Charset:** Supports ASCII, accented European Latin (`0x60-0x9F`), and Japanese katakana plus symbols (`0xA0-0xFE`) matching retail EU Tiny Chao Garden font tables, with lossless raw-byte preservation on same-family round-trips.
-- **Chao Passport:** Tracks every transferred Chao or Egg, logs a console visit timeline, and stores dropped cross-generation traits (Jewel shell, Stamina, alignment, grades, evolution axes) so returning home restores them automatically.
-- **3-Garden Mapping & Locked-Garden Safety:** Uses official garden names across all console games (`Neutral Garden`, `Hero Garden`, `Dark Garden` for SA2/SA2B; `Station Square Garden`, `Egg Carrier Garden`, `Mystic Ruins Garden` for SA1/SADX) and warns before placing a Chao into a garden that does not appear unlocked yet.
-- **SA2 Kindergarten Classroom Protection:** Preserves Kindergarten header bytes on every write and blocks moving or overwriting a Chao currently enrolled in the SA2/SA2B Kindergarten classroom unless forced.
-- **Unified Save Picker & Path Tools:** Single symmetrical `Save:` dropdown per side combining auto-detected emulator/Steam saves with recent files, plus a copyable exact path bar and **Folder** button that opens the file location in Explorer.
-- **Auto-Detect Saves:** Automatically scans common emulator and Steam save folders (including GameCube `.gci`/`.gcs`/`.sav`, PC Steam SA2/SADX, GBA `.sav`/`.srm`, Dreamcast VMU `.bin`, and Sonic Devanced NGPC `.sav`/`.srm`/`.ngf`/`.flash`/`.ngc`).
-- **Emulator In-Use Guards:** Warns before modifying a save file that appears to be open in a running emulator, with an explicit override checkbox when needed.
-- **Timestamped Backups & Undo:** Saves timestamped backups before every transfer, provides a **Backups & Undo** tab, and includes a one-click **Undo Last Transfer** toolbar button.
-- **Animated Transporter GUI:** Includes a ~30 FPS Transporter pad with a warp beam animation on transfer, a **Confirm Transfer** dialog, and clean minimalist geometric badges by default.
-- **External Art Pack Support (`chao-bridge-art`):** Optional sprite pack support with zero Sega assets committed in this repository.
+## What's Included
 
-## Quick Start
+- **Hatched Chao and Unhatched Eggs:** Move either your Chao or an unhatched Egg without wiping the other one.
+- **Link-Cable Style Move:** Moving a Chao removes it from the old game once the new save is verified. If you want a copy in both games, check **Advanced: Keep a Copy in Both Games**.
+- **Automatic Backups and Undo:** Chao Bridge saves a backup before every transfer. Use **Undo Last Transfer** or the **Backups & Undo** tab to roll back anytime.
+- **Chao Passport:** Tracks every game your Chao has visited. If a console cannot hold a special trait like a Jewel shell or Stamina, Passport saves it and puts it back when your Chao returns home.
+- **Official Garden Names:** Shows real garden names for every console game (`Neutral Garden`, `Hero Garden`, `Dark Garden`, `Station Square Garden`, `Egg Carrier Garden`, and `Mystic Ruins Garden`). It also warns you before putting a Chao into a garden that looks locked.
+- **Kindergarten Protection:** Keeps SA2 Kindergarten classroom data safe. It stops you from moving or overwriting a Chao currently enrolled in class.
+- **Auto-Found Saves and Game Guards:** Finds saves from common emulator folders and Steam libraries automatically. It warns you if an emulator or Steam game is still open so your save stays safe.
+- **Unified Save Picker and Path Bar:** Pick from one clean `Save:` menu on each side. Copy the exact file path or click **Folder** to open it in Explorer.
 
-Requires Python 3.11+ (standard library only, no `pip install` needed):
+## How to Use
+
+*Note: No game ROMs, save files, or copyrighted sprites are included here. You need your own legally obtained game saves.*
+
+1. Download `ChaoBridge-v1.0.1-win64.zip` from the [Releases page](https://github.com/ONLYUSEmeFEET/chao-bridge/releases) and unzip it.
+2. Double-click `ChaoBridge.exe` (or `Launch Chao Bridge.cmd`).
+3. Pick a save file on **Game 1** and another save file on **Game 2**.
+4. Click a Chao or Egg in the list and press **Send Chao**.
+
+### Optional Animated Sprites
+
+By default, Chao Bridge shows clean geometric color badges with zero copyrighted art bundled. To turn on real animated GBA Chao and Egg sprites:
+
+1. Open the **Setup & Help** tab in Chao Bridge.
+2. Click **Extract from GBA ROM...** and pick any region or version of *Sonic Advance*, *Sonic Advance 2*, *Sonic Pinball Party*, *Sonic Advance + Sonic Pinball Party*, or a GameCube *Tiny Chao Garden* multiboot `.gba` file.
+3. If you downloaded an external `chao-bridge-art.zip` hosted outside GitHub, click **Import Art Pack (.zip)...** instead.
+
+## Good to Know
+
+- **Dolphin raw cards:** Chao Bridge does not edit `.raw` GameCube memory cards directly. Open Dolphin, go to **Tools > Memory Card Manager**, select `SONIC2B__ALF` or `SONICADVENTURE_DX_CHAOGARDEN`, click **Export GCI**, and open that `.gci` file in Chao Bridge.
+- **Close games first:** Save and close your emulator or Steam game before transferring. Otherwise, the game may overwrite your transferred Chao when you quit.
+- **Dreamcast options:** Chao Transporter files (`ChaoAdventure2.vms` and `ChaoAdventure.vms`) are the safest way to send one Chao into Dreamcast. If your VMU is low on free blocks, Chao Bridge automatically defaults to **Put Directly in Garden**.
+- **Japanese and accented names:** Names with accents, katakana, and stars transfer across games that support them.
+
+## Command-Line Options
+
+You can also run Chao Bridge from a terminal with `python -m chao_bridge <command>`:
+
+| Command | What It Does |
+| :--- | :--- |
+| `gui` | Opens the desktop app. |
+| `inspect <file>` | Prints the Chao, Eggs, and details inside a save file. |
+| `convert --source <a> --dest <b> --target <t>` | Moves a Chao or Egg between two saves. Add `--copy` to keep both, or `--source-egg` to move an Egg. |
+| `undo` | Undoes the most recent transfer using saved backups. |
+| `backups` | Lists saved backup snapshots. |
+| `passport` | Lists Chao Passport records and visit counts. |
+| `discover` | Scans emulator and Steam folders for supported saves. |
+| `extract-art --rom <file.gba> --install` | Extracts optional animated sprites from any supported GBA ROM. |
+
+## Building from Source
+
+Requires Python 3.11 or newer. No extra packages are needed.
 
 ```powershell
-# Launch the desktop GUI
+# Launch from source
 python -m chao_bridge gui
 
-# Inspect any Sonic Devanced (NGPC), GBA, Dreamcast, GameCube, or PC Steam save
-python -m chao_bridge inspect path\to\sonic_devanced.srm
-python -m chao_bridge inspect path\to\sonic_devanced.sav
-python -m chao_bridge inspect path\to\sonic_devanced.ngc
-python -m chao_bridge inspect path\to\SONIC2B__ALF.gci
-python -m chao_bridge inspect path\to\vmu_save_B2.bin
-
-# Move a Sonic Devanced Chao into a GameCube SA2B .gci save
-python -m chao_bridge convert `
-  --source "sonic_devanced.srm" `
-  --dest "SONIC2B__ALF.gci" `
-  --target gc-sa2b
-
-# Move a GBA Chao into a Dreamcast Flycast VMU as a Chao Adventure 2 Transporter capsule
-python -m chao_bridge convert `
-  --source "Sonic Pinball Party.srm" `
-  --dest "vmu_save_D1.bin" `
-  --donor "ChaoAdventure2.vms" `
-  --target dc-sa2-vm
-
-# Copy without clearing the source slot (Advanced mode)
-python -m chao_bridge convert --copy --source save.srm --dest vmu_save_D1.bin --donor ChaoAdventure2.vms --target dc-sa2-vm
-```
-
-## Optional External Sprite Art Pack
-
-No copyrighted sprites or PNGs are stored inside `chao-bridge/`. If you supply your own retail EU Sonic Advance Tiny Chao Garden binary (`sa1eu_tcg.gba`), you can extract animated Chao and Egg sprite frames to an external folder or distributable zip using pure Python stdlib:
-
-```powershell
-# Install directly to %APPDATA%\ChaoBridge\art (Windows) or ~/.chao_bridge/art
-python scripts/extract_bridge_sprites.py --oracle path\to\sa1eu_tcg.gba --install
-
-# Or build a zip archive outside the repo
-python scripts/extract_bridge_sprites.py --oracle path\to\sa1eu_tcg.gba --zip C:\temp\chao-bridge-art.zip
-```
-
-Chao Bridge looks for an installed art pack in this order:
-1. Custom folder chosen in **Setup & Help** (`config.art_pack_dir`).
-2. `art/` folder next to the frozen executable (or local package root).
-3. `%APPDATA%\ChaoBridge\art\` on Windows (or `~/.chao_bridge/art/`).
-
-When no art pack is installed, the GUI renders clean geometric minimalist vector badges with color swatch, alignment ring, shiny sparkle pip, and jewel diamond pip.
-
-## Windows Standalone Build
-
-Build a single-file windowed executable (`ChaoBridge.exe`) using the bundled PyInstaller script:
-
-```powershell
+# Build standalone Windows ChaoBridge.exe
 powershell -ExecutionPolicy Bypass -File scripts\build_exe.ps1
 ```
 
-## Safety Guarantees
+## Technical Details
 
-- **Authentic Move** is enabled by default (clearing the source Chao slot after export, like a retail link cable). Copy mode is available under **Advanced: Keep a Copy in Both Games** in the GUI or `--copy` on the CLI.
-- Automatic timestamped backups and `.bak` files are written before modifying any save.
-- Every transfer writes a `.chao.json` sidecar receipt and updates the Chao Passport so cross-generation round-trips can restore dropped traits automatically.
-- Experimental target formats require explicit confirmation before writing.
+For binary format layouts, hex offsets, checksums, save container notes, and test commands, read [`docs/internals.md`](docs/internals.md) and [`docs/format_proofs.md`](docs/format_proofs.md).
+
+---
+
+Created by [ONLYUSEmeFEET](https://github.com/ONLYUSEmeFEET) with AI assistance from Gemini 4 (Gemini 4 Neon) in Google Antigravity. Licensed under the MIT License.

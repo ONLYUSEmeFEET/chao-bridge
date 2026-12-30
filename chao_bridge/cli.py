@@ -1533,6 +1533,16 @@ def main(argv: list[str] | None = None) -> int:
     pv_new = vmu_sub.add_parser("create", help="Create a blank formatted 128 KiB VMU .bin image.")
     pv_new.add_argument("out", type=Path)
 
+    p_art = sub.add_parser(
+        "extract-art",
+        help="Extract optional Chao & Egg sprite PNGs from any Sonic Advance / SA2 / Pinball Party GBA ROM.",
+    )
+    p_art.add_argument("--rom", "--oracle", dest="rom", type=Path, required=True, help="Path to any supported .gba ROM.")
+    p_art.add_argument("--install", action="store_true", help="Install into user art folder.")
+    p_art.add_argument("--out", type=Path, default=None, help="Output directory for extracted art pack.")
+    p_art.add_argument("--zip", type=Path, default=None, help="Output zip path for extracted art pack.")
+    p_art.add_argument("--scale", type=int, default=3, help="Nearest-neighbor upscale factor (default: 3).")
+
     sub.add_parser("gui", help="Launch the zero-dependency Tkinter desktop GUI.")
 
     args = parser.parse_args(argv)
@@ -1628,6 +1638,23 @@ def main(argv: list[str] | None = None) -> int:
             VmuImage.create_formatted().save(args.out)
             print(f"Created blank formatted 128 KiB VMU image: {args.out}")
             return 0
+
+    if args.cmd == "extract-art":
+        from .sprite_extractor import export_art_pack_zip, install_art_pack_from_rom
+
+        if not args.install and args.out is None and args.zip is None:
+            print("Specify at least one of --install, --out <dir>, or --zip <file>.")
+            return 1
+        if args.install:
+            dest, count, label = install_art_pack_from_rom(args.rom, scale=args.scale)
+            print(f"Installed {count} PNG sprites ({label}) to {dest}")
+        if args.out is not None:
+            dest, count, label = install_art_pack_from_rom(args.rom, dest_dir=args.out, scale=args.scale)
+            print(f"Installed {count} PNG sprites ({label}) to {dest}")
+        if args.zip is not None:
+            count, label = export_art_pack_zip(args.rom, args.zip, scale=args.scale)
+            print(f"Wrote {count} PNG sprites ({label}) to {args.zip}")
+        return 0
 
     if args.cmd == "gui":
         from .gui import launch_gui

@@ -2388,6 +2388,74 @@ class TestOverhaulFeatures(unittest.TestCase):
                 detect_file_kind(blank_ngc)
             self.assertIn("NgpCraftEmulator", str(ctx_ngc.exception))
 
+    def test_universal_gba_rom_sprite_extractor_and_zip_import(self) -> None:
+        import json
+        import zipfile
+
+        from chao_bridge.art_loader import ArtPackLoader
+        from chao_bridge.sprite_extractor import (
+            export_art_pack_zip,
+            install_art_pack_from_zip,
+            locate_tcg_assets,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            tp = Path(td)
+
+            # 1. Invalid .gba raises clear plain-English error
+            bad_rom = tp / "not_a_chao_rom.gba"
+            bad_rom.write_bytes(b"\x00" * 4096)
+            with self.assertRaises(ValueError) as ctx_bad:
+                locate_tcg_assets(bad_rom.read_bytes(), source_name=bad_rom.name)
+            self.assertIn("Sonic Advance", str(ctx_bad.exception))
+
+            # 2. Zip-slip traversal is strictly rejected
+            evil_zip = tp / "evil.zip"
+            with zipfile.ZipFile(evil_zip, "w") as zf:
+                zf.writestr("manifest.json", json.dumps({"schema": "chao-bridge-art-v1"}))
+                zf.writestr("../escape.png", b"\x89PNG\r\n\x1a\n")
+            with self.assertRaises(ValueError) as ctx_slip:
+                install_art_pack_from_zip(evil_zip, dest_dir=tp / "out_evil")
+            self.assertIn("Unsafe", str(ctx_slip.exception))
+
+            # 3. Single top-level folder wrapped art pack zip imports cleanly
+            tiny_png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+            wrapped_zip = tp / "wrapped.zip"
+            with zipfile.ZipFile(wrapped_zip, "w") as zf:
+                zf.writestr(
+                    "chao-bridge-art/manifest.json",
+                    json.dumps({"schema": "chao-bridge-art-v1", "version": "1.2.0", "sprites": {}}),
+                )
+                zf.writestr("chao-bridge-art/sprites/chao_00_0.png", tiny_png)
+            installed_dir, cnt = install_art_pack_from_zip(wrapped_zip, dest_dir=tp / "out_wrap")
+            self.assertEqual(cnt, 1)
+            self.assertTrue((installed_dir / "manifest.json").is_file())
+            self.assertTrue((installed_dir / "sprites" / "chao_00_0.png").is_file())
+
+            # 4. Real multi-ROM verification across ALL local Sonic Advance / SA2 / SPP / Multiboot ROMs
+            rom_dir = REF_ROOT / "sonic_advance" / "roms"
+            if rom_dir.is_dir():
+                roms = sorted(rom_dir.glob("*.gba"))
+                self.assertGreaterEqual(len(roms), 1)
+                ref_tuple = None
+                for rp in roms:
+                    cp, ep, ct, ut, label = locate_tcg_assets(rp.read_bytes(), source_name=rp.name)
+                    self.assertTrue(label)
+                    if ref_tuple is None:
+                        ref_tuple = (cp, ep, ct, ut)
+                    else:
+                        self.assertEqual((cp, ep, ct, ut), ref_tuple, f"Asset mismatch in {rp.name}")
+
+                # Full export zip -> import zip -> ArtPackLoader round-trip
+                out_zip = tp / "chao-bridge-art.zip"
+                png_cnt, src_label = export_art_pack_zip(roms[0], out_zip, scale=2)
+                self.assertGreater(png_cnt, 100)
+                self.assertTrue(src_label)
+                inst_dir, imp_cnt = install_art_pack_from_zip(out_zip, dest_dir=tp / "imported_art")
+                self.assertEqual(imp_cnt, png_cnt)
+                loader = ArtPackLoader(inst_dir)
+                self.assertTrue(loader.is_loaded)
+
 
 if __name__ == "__main__":
     unittest.main()

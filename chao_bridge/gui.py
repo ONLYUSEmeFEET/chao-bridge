@@ -748,24 +748,40 @@ class ChaoBridgeApp(tk.Tk):
         ttk.Label(
             art_card,
             text=(
-                "Chao Bridge ships with clean minimalist badges by default. "
-                "To display authentic animated GBA sprites, install an external chao-bridge-art pack "
-                "or select its folder below."
+                "Chao Bridge ships with clean minimalist badges and zero copyrighted sprites inside the repo. "
+                "To enable animated GBA Chao & Egg sprites, either extract them locally from ANY region/version "
+                "of Sonic Advance, Sonic Advance 2, Sonic Pinball Party, or a Tiny Chao Garden multiboot .gba ROM, "
+                "or import an externally hosted chao-bridge-art.zip."
             ),
             style="CardMuted.TLabel",
             wraplength=760,
             justify=tk.LEFT,
         ).pack(anchor="w", pady=(2, 8))
 
+        art_btn_row = ttk.Frame(art_card, style="Card.TFrame")
+        art_btn_row.pack(fill=tk.X, pady=(0, 8))
+        ttk.Button(
+            art_btn_row,
+            text="Extract from GBA ROM...",
+            style="Send.TButton",
+            command=self._extract_art_from_rom,
+        ).pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Button(
+            art_btn_row,
+            text="Import Art Pack (.zip)...",
+            style="Soft.TButton",
+            command=self._import_art_zip,
+        ).pack(side=tk.LEFT, padx=(0, 8))
+        self.art_badge = tk.Label(art_btn_row, text="Badges Only", width=14, font=("Segoe UI", 9, "bold"), pady=2)
+        self.art_badge.pack(side=tk.RIGHT)
+
         art_row = ttk.Frame(art_card, style="Card.TFrame")
         art_row.pack(fill=tk.X)
         ttk.Label(art_row, text="Art Pack Folder:", style="Card.TLabel", width=18).pack(side=tk.LEFT)
         ttk.Entry(art_row, textvariable=self.art_dir_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
         ttk.Button(art_row, text="Browse Folder...", style="Soft.TButton", command=self._pick_art_dir).pack(
-            side=tk.LEFT, padx=(0, 6)
+            side=tk.LEFT
         )
-        self.art_badge = tk.Label(art_row, text="Badges Only", width=14, font=("Segoe UI", 9, "bold"), pady=2)
-        self.art_badge.pack(side=tk.RIGHT)
         self.art_status_lbl = ttk.Label(art_card, text="", style="CardMuted.TLabel")
         self.art_status_lbl.pack(anchor="w", pady=(6, 0))
 
@@ -781,18 +797,59 @@ class ChaoBridgeApp(tk.Tk):
         self.sa2_badge = self._donor_row(donors, "Sonic Adventure 2 (ChaoAdventure2.vms):", self.sa2_donor_var, "sa2")
         self.sa1_badge = self._donor_row(donors, "Sonic Adventure 1 (ChaoAdventure.vms):", self.sa1_donor_var, "sa1")
 
+    def _apply_installed_art_dir(self, installed_dir: Path) -> None:
+        self.art_dir_var.set(str(installed_dir))
+        if hasattr(self.cfg, "art_pack_dir"):
+            self.cfg.art_pack_dir = str(installed_dir)
+            save_config(self.cfg)
+        self.art_loader.reload(str(installed_dir))
+        self.chao_card.refresh_art()
+        self._refresh_art_badge()
+
+    def _extract_art_from_rom(self) -> None:
+        try:
+            chosen = filedialog.askopenfilename(
+                title="Select Any Sonic Advance / SA2 / Pinball Party GBA ROM",
+                filetypes=[("Game Boy Advance ROM", "*.gba"), ("All Files", "*.*")],
+            )
+            if not chosen:
+                return
+            from .sprite_extractor import install_art_pack_from_rom
+
+            dest_dir, count, label = install_art_pack_from_rom(Path(chosen))
+            self._apply_installed_art_dir(dest_dir)
+            messagebox.showinfo(
+                "Sprites Extracted!",
+                f"Extracted {count} Chao & Egg sprites from {label}.\n\nInstalled to:\n{dest_dir}",
+            )
+        except Exception as exc:
+            messagebox.showerror("Could Not Extract Sprites", str(exc))
+
+    def _import_art_zip(self) -> None:
+        try:
+            chosen = filedialog.askopenfilename(
+                title="Select External chao-bridge-art.zip",
+                filetypes=[("Chao Bridge Art Pack", "*.zip"), ("All Files", "*.*")],
+            )
+            if not chosen:
+                return
+            from .sprite_extractor import install_art_pack_from_zip
+
+            dest_dir, count = install_art_pack_from_zip(Path(chosen))
+            self._apply_installed_art_dir(dest_dir)
+            messagebox.showinfo(
+                "Art Pack Imported!",
+                f"Imported {count} Chao & Egg sprites.\n\nInstalled to:\n{dest_dir}",
+            )
+        except Exception as exc:
+            messagebox.showerror("Could Not Import Art Pack", str(exc))
+
     def _pick_art_dir(self) -> None:
         try:
             chosen = filedialog.askdirectory(title="Select chao-bridge-art Folder (contains manifest.json)")
             if not chosen:
                 return
-            self.art_dir_var.set(chosen)
-            if hasattr(self.cfg, "art_pack_dir"):
-                self.cfg.art_pack_dir = chosen
-                save_config(self.cfg)
-            self.art_loader.reload(chosen)
-            self.chao_card.refresh_art()
-            self._refresh_art_badge()
+            self._apply_installed_art_dir(Path(chosen))
         except Exception as exc:
             messagebox.showerror("Could Not Load Art Pack", str(exc))
 
