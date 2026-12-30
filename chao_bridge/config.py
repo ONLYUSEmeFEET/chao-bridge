@@ -17,6 +17,9 @@ def _discover_donor(filename: str) -> str:
         pkg_root.parent / "sonic-devanced" / "reference" / "chao" / "vmu_capsules" / filename,
         pkg_root.parent / "sonic-devanced" / "reference" / filename,
     ]
+    for parent in list(pkg_root.parents)[:3]:
+        candidates.append(parent / "sonic-devanced" / "reference" / "chao" / "vmu_capsules" / filename)
+        candidates.append(parent / "sonic-devanced" / "reference" / filename)
     for path in candidates:
         if path.exists():
             return str(path)
@@ -31,6 +34,9 @@ class BridgeConfig:
     donor_sa1_vm: str = ""
     authentic_move: bool = True
     auto_sidecar: bool = True
+    extra_scan_dirs: list[str] = dataclasses.field(default_factory=list)
+    art_pack_dir: str = ""
+    allow_copy_mode: bool = False
 
     def ensure_defaults(self) -> None:
         if not self.donor_sa2_vm or not Path(self.donor_sa2_vm).exists():
@@ -63,6 +69,11 @@ def load_config(path: Path = CONFIG_PATH) -> BridgeConfig:
                 cfg.donor_sa1_vm = str(raw.get("donor_sa1_vm", ""))
                 cfg.authentic_move = bool(raw.get("authentic_move", True))
                 cfg.auto_sidecar = bool(raw.get("auto_sidecar", True))
+                cfg.extra_scan_dirs = [
+                    str(p) for p in raw.get("extra_scan_dirs", []) if isinstance(p, str)
+                ]
+                cfg.art_pack_dir = str(raw.get("art_pack_dir", ""))
+                cfg.allow_copy_mode = bool(raw.get("allow_copy_mode", False))
         except Exception:
             pass
     cfg.ensure_defaults()

@@ -9,18 +9,26 @@ Verified bit-exact against 6 real GameCube .gci saves (3 SA2B + 3 SADX):
   - SADX (SONICADVENTURE_DX_CHAOGARDEN):
       * Checksum offset = 0x000 (span 0x3040..0xF860, 4 sum bytes interleaved at 0xF858..0xF85F)
       * 24 Chao slots of 0x800 bytes starting at payload + 0x3858 (file + 0x3898)
+  - Unhatched Eggs are stored directly in any slot with chao_type == 0x01 at +0x80;
+    both parsing and patching delegate to gba_tcg.parse_sa2b_chao_block /
+    gba_tcg.patch_sa2b_chao_block (preserving raw_name_bytes for active Chao).
 """
 
 from __future__ import annotations
 
+import struct
 from pathlib import Path
 
 from .gba_tcg import parse_sa2b_chao_block, patch_sa2b_chao_block
-from .model import CanonicalChao
+from .model import CanonicalChao, normalize_garden_for_target
 
 GCI_HEADER_SIZE = 0x40
 GCI_PAYLOAD_SIZE = 0x10000
 GCI_TOTAL_SIZE = GCI_HEADER_SIZE + GCI_PAYLOAD_SIZE
+GCS_HEADER_PREFIX = b"GCSAVE\x00"
+GCS_GCI_OFFSET = 0x110
+DATEL_HEADER_PREFIX = b"DATELGC_SAVE\x00"
+DATEL_GCI_OFFSET = 0x80
 
 GC_DATA_BASE = 0x3040
 GC_SLOT_SIZE = 0x800
@@ -96,22 +104,47 @@ def fix_gc_chao_checksum(payload: bytearray, sum_off: int) -> None:
 
 
 def detect_gc_variant(raw: bytes) -> tuple[str, int, int, int]:
-    """Identify a GameCube .gci or raw 64 KiB Chao Garden save.
+    """Identify a GameCube .gci, .gcs, Datel .sav, or raw 64 KiB Chao Garden save.
 
     Returns (variant_name, header_size, sum_off, slots_base).
     variant_name is 'gc-sa2b' or 'gc-sadx'.
     """
-    if len(raw) == GCI_TOTAL_SIZE:
+    gci_base: int | None = None
+    if raw.startswith(GCS_HEADER_PREFIX):
+        gci_base = GCS_GCI_OFFSET
+        hdr = GCS_GCI_OFFSET + GCI_HEADER_SIZE
+    elif raw.startswith(DATEL_HEADER_PREFIX):
+        gci_base = DATEL_GCI_OFFSET
+        hdr = DATEL_GCI_OFFSET + GCI_HEADER_SIZE
+    elif len(raw) == GCI_TOTAL_SIZE or (
+        len(raw) >= 0x40 and (b"SONIC2B" in raw[8:40] or b"SONICADVENTURE" in raw[8:40])
+    ):
+        gci_base = 0
         hdr = GCI_HEADER_SIZE
-        fname = raw[8:40].split(b"\x00")[0].decode("ascii", errors="ignore")
-        payload = raw[hdr:]
+    elif len(raw) == GCI_PAYLOAD_SIZE:
+        hdr = 0
+    else:
+        raise ValueError(f"Expected 65600-byte .gci or 65536-byte Chao Garden file, got {len(raw)} bytes.")
+
+    if gci_base is not None and len(raw) >= gci_base + GCI_HEADER_SIZE:
+        fname = raw[gci_base + 8 : gci_base + 40].split(b"\x00")[0].decode("ascii", errors="ignore")
+        if len(raw) != hdr + GCI_PAYLOAD_SIZE:
+            if "SONIC2B__S" in fname or (fname.startswith("SONIC2B") and "ALF" not in fname):
+                raise ValueError(
+                    f"'{fname}' is a Sonic Adventure 2: Battle Main Story save, not a Chao Garden save. "
+                    "In Dolphin's Memory Card Manager, export the 64 KiB 'SONIC2B__ALF' Chao Garden file as .gci instead."
+                )
+            raise ValueError(
+                "Expected a 64 KiB GameCube Chao Garden file (SONIC2B__ALF or SONICADVENTURE_DX_CHAOGARDEN), "
+                f"got '{fname or 'unknown'}' ({len(raw):,} bytes)."
+            )
+        payload = raw[hdr : hdr + GCI_PAYLOAD_SIZE]
         if "SONIC2B" in fname:
             return "gc-sa2b", hdr, GC_SA2B_SUM_OFF, GC_SA2B_SLOTS_BASE
         if "CHAOGARDEN" in fname or "SONICADVENTURE_DX" in fname:
             return "gc-sadx", hdr, GC_SADX_SUM_OFF, GC_SADX_SLOTS_BASE
-    elif len(raw) == GCI_PAYLOAD_SIZE:
-        hdr = 0
-        payload = raw
+    elif len(raw) == hdr + GCI_PAYLOAD_SIZE:
+        payload = raw[hdr : hdr + GCI_PAYLOAD_SIZE]
     else:
         raise ValueError(f"Expected 65600-byte .gci or 65536-byte Chao Garden file, got {len(raw)} bytes.")
 
@@ -147,6 +180,31 @@ def read_gc_chao_slots(path_or_bytes: Path | bytes) -> tuple[str, list[tuple[int
     return variant, found
 
 
+def detect_gc_unlocked_gardens(raw: bytes) -> set[int]:
+    """Return the set of GameCube SA2B (0x01..0x03) or SADX (0x04..0x06) unlocked gardens."""
+    variant, hdr, _, slots_base = detect_gc_variant(raw)
+    payload = raw[hdr:]
+    if variant == "gc-sa2b":
+        unlocked: set[int] = {0x01}
+        valid = (0x01, 0x02, 0x03)
+        flags = struct.unpack_from(">I", payload, 0x304C)[0]
+        if flags & 0x10:
+            unlocked.add(0x02)
+        if flags & 0x40:
+            unlocked.add(0x03)
+    else:
+        unlocked = {0x04}
+        valid = (0x04, 0x05, 0x06)
+    for i in range(GC_SLOT_COUNT):
+        off = slots_base + i * GC_SLOT_SIZE
+        chao_type = payload[off + 0x80]
+        garden = payload[off + 0x81]
+        init_flag = payload[off + 0x84]
+        if chao_type != 0x00 and init_flag == 0xFF and garden in valid:
+            unlocked.add(garden)
+    return unlocked
+
+
 def patch_gc_chao_slot(
     donor_raw: bytes,
     chao: CanonicalChao,
@@ -170,16 +228,50 @@ def patch_gc_chao_slot(
 
     off = slots_base + slot_index * GC_SLOT_SIZE
     old_block = bytes(payload[off : off + GC_SLOT_SIZE])
+    was_empty = old_block[0x80] == 0x00
     patched = bytearray(patch_sa2b_chao_block(old_block, chao))
+
+    patched[0x81] = normalize_garden_for_target(chao.garden, variant)
 
     # Stamp this garden's ID so SA2B/SADX recognizes the Chao as home here
     gid_off = 0x3044 if variant == "gc-sa2b" else 0x3040
-    patched[0x94:0x98] = payload[gid_off : gid_off + 4]
+    patched[0x90:0x94] = payload[gid_off : gid_off + 4]
+    patched[0x94:0x98] = b"\x00\x00\x00\x00"
+    if patched[0x98:0x9C] == b"\x00\x00\x00\x00":
+        struct.pack_into(">I", patched, 0x98, 0x6E000001 + slot_index)
+
+    if variant == "gc-sadx" and was_empty:
+        patched[0x4E4:0x4EC] = b"\xFF" * 8
+        if not chao.is_egg:
+            struct.pack_into(">I", patched, 0x4DC, 0xFF)
 
     payload[off : off + GC_SLOT_SIZE] = patched
     fix_gc_chao_checksum(payload, sum_off)
     out[hdr:] = payload
     return bytes(out), slot_index, variant
+
+
+def is_gc_sa2b_slot_in_kindergarten(raw: bytes, slot_index: int) -> bool:
+    """Return True if the specified GameCube SA2B slot appears enrolled in Kindergarten."""
+    if not (0 <= slot_index < GC_SLOT_COUNT):
+        return False
+    try:
+        variant, hdr, _, slots_base = detect_gc_variant(raw)
+    except ValueError:
+        return False
+    if variant != "gc-sa2b":
+        return False
+    payload = raw[hdr:]
+    off = slots_base + slot_index * GC_SLOT_SIZE
+    slot = payload[off : off + GC_SLOT_SIZE]
+    if slot[0x80] == 0x00:
+        return False
+    if slot[0x81] == 0x09:
+        return True
+    uid = slot[0x98:0x9C]
+    if any(uid) and uid in payload[0x3058:GC_SA2B_SLOTS_BASE]:
+        return True
+    return False
 
 
 def clear_gc_chao_slot(raw: bytes, slot_index: int) -> bytes:

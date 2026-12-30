@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
 import tkinter as tk
 from pathlib import Path
 from tkinter import ttk
-from typing import Callable
+from typing import Any, Callable
 
+from .art_loader import ArtPackLoader, draw_minimal_silhouette, draw_sparkle_overlay
 from .cli import SaveSummary, SlotInfo
-from .model import CanonicalChao, grade_letter
+from .model import (
+    CanonicalChao,
+    garden_options_for_target,
+    grade_letter,
+    starter_garden_for_target,
+)
 
 # Bright, welcoming Chao Garden color palette
 BG_SKY = "#EAF6FF"
@@ -32,62 +40,6 @@ STAT_COLORS = {
     "Power": "#EF4444",
     "Stamina": "#F59E0B",
 }
-
-CHAO_BODY_HEX: dict[int, str] = {
-    0x00: "#7DD3FC",  # Normal sky blue
-    0x01: "#FDE047",  # Yellow
-    0x02: "#F8FAFC",  # White
-    0x03: "#A16207",  # Brown
-    0x04: "#38BDF8",  # Sky Blue
-    0x05: "#F472B6",  # Pink
-    0x06: "#3B82F6",  # Blue
-    0x07: "#94A3B8",  # Grey
-    0x08: "#4ADE80",  # Green
-    0x09: "#F87171",  # Red
-    0x0A: "#A3E635",  # Lime Green
-    0x0B: "#A855F7",  # Purple
-    0x0C: "#FB923C",  # Orange
-    0x0D: "#334155",  # Black
-}
-
-# 16x16 pixel-art Chao & Egg templates rendered on Canvas
-_CHAO_PIXELS = [
-    "................",
-    "................",
-    "....11111111....",
-    "...1222222221...",
-    "..122222222221..",
-    "..122132213221..",
-    "..122112211221..",
-    "..124221122421..",
-    "...1222222221...",
-    "...1233333321...",
-    "..122333333221..",
-    "..122233332221..",
-    "...1122222211...",
-    "....12411421....",
-    "....111..111....",
-    "................",
-]
-
-_EGG_PIXELS = [
-    "................",
-    "................",
-    "......1111......",
-    ".....133331.....",
-    "....13333331....",
-    "...1332233331...",
-    "...1322223331...",
-    "...1332233331...",
-    "...1333332231...",
-    "...1333322231...",
-    "...1333332231...",
-    "....13333331....",
-    ".....122221.....",
-    "......1111......",
-    "................",
-    "................",
-]
 
 
 def apply_chao_theme(root: tk.Tk) -> None:
@@ -154,11 +106,20 @@ def apply_chao_theme(root: tk.Tk) -> None:
 
 
 class ChaoCard(ttk.Frame):
-    """Visual Chao Profile Card with pixel portrait, colored stat bars, and alignment gauge."""
+    """Visual Chao Profile Card with animated art-pack portrait or minimalist badge."""
 
-    def __init__(self, parent: tk.Widget) -> None:
-        super().__init__(parent, style="Card.TFrame", padding=12)
+    def __init__(self, parent: tk.Widget, art_loader: ArtPackLoader | None = None) -> None:
+        super().__init__(parent, style="Card.TFrame", padding=9)
+        self._art = art_loader or ArtPackLoader()
+        self._current_chao: CanonicalChao | None = None
+        self._anim_frames: list[tk.PhotoImage] = []
+        self._anim_idx = 0
+        self._anim_tick = 0
+        self._anim_after: str | None = None
+        self._destroyed = False
+
         self._build()
+        self.portrait.bind("<Destroy>", self._on_destroy)
         self.show_empty()
 
     def _build(self) -> None:
@@ -169,7 +130,7 @@ class ChaoCard(ttk.Frame):
             top,
             width=96,
             height=96,
-            bg="#DCFCE7",
+            bg="#F0FDF4",
             highlightthickness=2,
             highlightbackground="#86EFAC",
         )
@@ -190,23 +151,23 @@ class ChaoCard(ttk.Frame):
         self.mood_lbl = ttk.Label(info, text="", style="Gold.TLabel")
         self.mood_lbl.pack(anchor="w", pady=(6, 0))
 
-        ttk.Separator(self, orient=tk.HORIZONTAL).pack(fill=tk.X, pady=10)
+        ttk.Separator(self, orient=tk.HORIZONTAL).pack(fill=tk.X, pady=5)
 
         # 5 Color-coded Stat Bars
         self._stat_bars: dict[str, tuple[tk.Canvas, ttk.Label]] = {}
         for stat_name in ("Swim", "Fly", "Run", "Power", "Stamina"):
             row = ttk.Frame(self, style="Card.TFrame")
-            row.pack(fill=tk.X, pady=3)
+            row.pack(fill=tk.X, pady=1)
             ttk.Label(row, text=f"{stat_name:7s}", style="Card.TLabel", width=8).pack(side=tk.LEFT)
-            bar = tk.Canvas(row, width=130, height=14, bg="#E2E8F0", highlightthickness=0)
+            bar = tk.Canvas(row, width=130, height=13, bg="#E2E8F0", highlightthickness=0)
             bar.pack(side=tk.LEFT, padx=(4, 8))
             val_lbl = ttk.Label(row, text="Lv 01  (0)  E", style="CardMuted.TLabel", width=16)
             val_lbl.pack(side=tk.LEFT)
             self._stat_bars[stat_name] = (bar, val_lbl)
 
-        ttk.Separator(self, orient=tk.HORIZONTAL).pack(fill=tk.X, pady=10)
+        ttk.Separator(self, orient=tk.HORIZONTAL).pack(fill=tk.X, pady=5)
 
-        # Dark <-> Neutral <-> Hero alignment gauge
+        # Dark - Neutral - Hero alignment gauge
         align_hdr = ttk.Frame(self, style="Card.TFrame")
         align_hdr.pack(fill=tk.X)
         ttk.Label(align_hdr, text="Dark", style="CardMuted.TLabel").pack(side=tk.LEFT)
@@ -217,42 +178,83 @@ class ChaoCard(ttk.Frame):
         self.align_bar = tk.Canvas(self, height=14, bg="#E2E8F0", highlightthickness=0)
         self.align_bar.pack(fill=tk.X, pady=(4, 0))
 
+    def cancel_timers(self) -> None:
+        self._destroyed = True
+        if self._anim_after is not None:
+            try:
+                self.after_cancel(self._anim_after)
+            except tk.TclError:
+                pass
+            self._anim_after = None
+
+    def _on_destroy(self, _event: tk.Event) -> None:
+        self.cancel_timers()
+
+    def _stop_anim(self) -> None:
+        if self._anim_after is not None:
+            try:
+                self.after_cancel(self._anim_after)
+            except tk.TclError:
+                pass
+            self._anim_after = None
+
+    def _step_anim(self) -> None:
+        if self._destroyed or self._current_chao is None or not self._anim_frames:
+            self._anim_after = None
+            return
+        try:
+            self.portrait.delete("all")
+            frame = self._anim_frames[self._anim_idx % len(self._anim_frames)]
+            self.portrait.create_image(48, 48, image=frame)
+            draw_sparkle_overlay(
+                self.portrait,
+                48,
+                48,
+                self._anim_tick,
+                shiny=bool(self._current_chao.shiny),
+                jewel=bool(self._current_chao.jewel),
+                radius=34.0,
+            )
+            self._anim_tick += 1
+            if self._anim_tick % 3 == 0:
+                self._anim_idx += 1
+            needs_loop = len(self._anim_frames) > 1 or bool(self._current_chao.shiny) or bool(self._current_chao.jewel)
+            if needs_loop:
+                self._anim_after = self.after(120, self._step_anim)
+            else:
+                self._anim_after = None
+        except tk.TclError:
+            self._destroyed = True
+            self._anim_after = None
+
     def _draw_portrait(self, chao: CanonicalChao | None) -> None:
+        self._stop_anim()
+        self._current_chao = chao
+        self._anim_idx = 0
         self.portrait.delete("all")
+
         if chao is None:
-            self.portrait.create_text(48, 48, text="No Chao\nSelected", fill=TEXT_MUTED, font=("Segoe UI", 9, "bold"))
+            self._anim_frames = []
+            self.portrait.create_text(
+                48,
+                48,
+                text="No Chao\nSelected",
+                fill=TEXT_MUTED,
+                font=("Segoe UI", 9, "bold"),
+            )
             return
 
-        px = 5
-        ox = 8
-        oy = 12
-        is_egg = chao.chao_type == 0x01
-        body = CHAO_BODY_HEX.get(chao.color, "#7DD3FC")
-        cmap = {
-            "1": "#0F172A",
-            "2": body,
-            "3": "#FFFFFF",
-            "4": "#F472B6",
-        }
-        grid = _EGG_PIXELS if is_egg else _CHAO_PIXELS
-        for y, row in enumerate(grid):
-            for x, ch in enumerate(row):
-                col = cmap.get(ch)
-                if col:
-                    x0 = ox + x * px
-                    y0 = oy + y * px
-                    self.portrait.create_rectangle(x0, y0, x0 + px, y0 + px, fill=col, outline="")
+        frames = self._art.get_frames(chao)
+        if frames:
+            self._anim_frames = frames
+            self._step_anim()
+        else:
+            self._anim_frames = []
+            draw_minimal_silhouette(self.portrait, 48, 48, chao, size=82, bob_y=0.0)
 
-        if not is_egg:
-            # Emotion ball / Hero halo / Dark spike above head
-            if chao.alignment >= 0.45:
-                self.portrait.create_oval(34, 4, 62, 13, outline="#FACC15", width=3)
-            elif chao.alignment <= -0.45:
-                self.portrait.create_polygon(48, 2, 41, 15, 55, 15, fill="#EF4444", outline="#7F1D1D")
-            else:
-                self.portrait.create_oval(43, 4, 53, 14, fill="#FACC15", outline="#CA8A04", width=1)
-            if chao.shiny:
-                self.portrait.create_text(82, 14, text="*", fill="#F59E0B", font=("Segoe UI", 14, "bold"))
+    def refresh_art(self) -> None:
+        """Re-render the current Chao after reloading an external art pack."""
+        self._draw_portrait(self._current_chao)
 
     def show_empty(self, message: str = "Click any Chao to inspect it") -> None:
         self._draw_portrait(None)
@@ -260,7 +262,7 @@ class ChaoCard(ttk.Frame):
         self.type_lbl.config(text=message)
         self.color_lbl.config(text="")
         self.mood_lbl.config(text="")
-        for stat_name, (bar, lbl) in self._stat_bars.items():
+        for _stat_name, (bar, lbl) in self._stat_bars.items():
             bar.delete("all")
             lbl.config(text="--")
         self.align_bar.delete("all")
@@ -268,10 +270,22 @@ class ChaoCard(ttk.Frame):
 
     def show_chao(self, chao: CanonicalChao) -> None:
         self._draw_portrait(chao)
-        self.name_lbl.config(text=chao.name or "(Unnamed Chao)")
+        if chao.is_egg:
+            self.name_lbl.config(text=chao.display_name())
+            self.type_lbl.config(text="[Unhatched Egg]")
+            self.color_lbl.config(text=f"Shell: {chao.color_name()}")
+            self.mood_lbl.config(text="Ready to hatch in your target garden!")
+            for _stat_name, (bar, lbl) in self._stat_bars.items():
+                bar.delete("all")
+                lbl.config(text="-- (Egg)")
+            self.align_bar.delete("all")
+            self.align_lbl.config(text="Unhatched")
+            return
+
+        self.name_lbl.config(text=chao.display_name())
         self.type_lbl.config(text=chao.type_name())
         self.color_lbl.config(text=chao.color_name())
-        self.mood_lbl.config(text=f"Happiness: {chao.happiness:+d}   |   Belly: {chao.belly}")
+        self.mood_lbl.config(text=f"Happiness: {chao.happiness:+d}  |  Belly: {chao.belly}")
 
         stats = [
             ("Swim", chao.swim_level, chao.swim_points, chao.swim_grade),
@@ -286,12 +300,11 @@ class ChaoCard(ttk.Frame):
             pct = max(0.0, min(1.0, lvl / 99.0))
             fill_w = max(4 if lvl > 0 else 0, int(130 * pct))
             if fill_w > 0:
-                bar.create_rectangle(0, 0, fill_w, 14, fill=STAT_COLORS[stat_name], outline="")
-            # Display +1 TCG level alongside console points & grade
-            lbl.config(text=f"Lv {lvl + 1:02d} ({pts:4d}) {grade_letter(grd)}")
+                bar.create_rectangle(0, 0, fill_w, 13, fill=STAT_COLORS[stat_name], outline="")
+            lbl.config(text=f"Lv {min(99, lvl + 1):02d} ({pts:4d}) {grade_letter(grd)}")
 
         self.align_bar.delete("all")
-        w = max(220, self.align_bar.winfo_width() or 240)
+        w = max(220, int(self.align_bar.winfo_width() or 240))
         mid = w // 2
         self.align_bar.create_rectangle(mid - 1, 0, mid + 1, 14, fill="#94A3B8", outline="")
         pos = int(((max(-1.0, min(1.0, chao.alignment)) + 1.0) / 2.0) * (w - 10)) + 5
@@ -306,7 +319,7 @@ class ChaoCard(ttk.Frame):
 
 
 class ConsolePane(ttk.Frame):
-    """Self-contained Left/Right game save panel with clickable Chao roster."""
+    """Self-contained Left/Right game save panel with auto-discovery and clickable Chao roster."""
 
     def __init__(
         self,
@@ -322,32 +335,66 @@ class ConsolePane(ttk.Frame):
         self._on_slot_selected = on_slot_selected
         self.summary: SaveSummary | None = None
         self._slots_by_iid: dict[str, SlotInfo] = {}
+        self._discovered_items: list[tuple[Path, str]] = []
+        self._recent_paths: list[Path] = []
+        self._friendly_cache: dict[Path, str] = {}
+        self._picker_map: dict[str, Path] = {}
 
         self.dc_mode_var = tk.StringVar(value="transporter")
         self.dc_game_var = tk.StringVar(value="sa2")
-        self.recent_var = tk.StringVar(value="")
+        self.garden_var = tk.StringVar(value="")
+        self._garden_map: dict[str, int] = {}
+        self.save_var = tk.StringVar(value="Click Browse... to open a save")
+        self.path_var = tk.StringVar(value="")
 
         self._build(title, on_open_clicked, on_new_vmu_clicked)
+        self.dc_mode_var.trace_add("write", lambda *_a: self._refresh_garden_picker())
+        self.dc_game_var.trace_add("write", lambda *_a: self._refresh_garden_picker())
 
     def _build(self, title: str, on_open_clicked, on_new_vmu_clicked) -> None:
         hdr = ttk.Frame(self, style="Card.TFrame")
         hdr.pack(fill=tk.X)
         ttk.Label(hdr, text=title, style="CardTitle.TLabel").pack(side=tk.LEFT)
-        ttk.Button(hdr, text="Open Save...", style="Primary.TButton", command=on_open_clicked).pack(side=tk.RIGHT)
+        hdr_btns = ttk.Frame(hdr, style="Card.TFrame")
+        hdr_btns.pack(side=tk.RIGHT)
+        ttk.Button(hdr_btns, text="+ Blank VMU", style="Soft.TButton", command=on_new_vmu_clicked).pack(
+            side=tk.RIGHT, padx=(6, 0)
+        )
+        ttk.Button(hdr_btns, text="Browse...", style="Primary.TButton", command=on_open_clicked).pack(side=tk.RIGHT)
 
-        # Recent saves dropdown + New Blank Memory Card shortcut
-        sub_btns = ttk.Frame(self, style="Card.TFrame")
-        sub_btns.pack(fill=tk.X, pady=(6, 4))
-        self.recent_combo = ttk.Combobox(sub_btns, textvariable=self.recent_var, state="readonly")
-        self.recent_combo.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
-        self.recent_combo.bind("<<ComboboxSelected>>", self._handle_recent)
-        ttk.Button(sub_btns, text="+ Blank VMU", style="Soft.TButton", command=on_new_vmu_clicked).pack(side=tk.RIGHT)
+        # Single unified Save Picker (auto-detected + recent saves, clean labels)
+        pick_row = ttk.Frame(self, style="Card.TFrame")
+        pick_row.pack(fill=tk.X, pady=(6, 4))
+        ttk.Label(pick_row, text="Save:", style="CardMuted.TLabel").pack(side=tk.LEFT, padx=(0, 6))
+        self.save_combo = ttk.Combobox(pick_row, textvariable=self.save_var, state="readonly")
+        self.save_combo.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.save_combo.bind("<<ComboboxSelected>>", self._handle_picker_select)
 
         # Friendly game & status badge
         self.game_lbl = ttk.Label(self, text="No save loaded yet", style="Card.TLabel", font=("Segoe UI", 10, "bold"))
-        self.game_lbl.pack(anchor="w", pady=(4, 0))
-        self.meta_lbl = ttk.Label(self, text="Click 'Open Save...' to pick a GBA, Dreamcast, or NGPC save", style="CardMuted.TLabel")
-        self.meta_lbl.pack(anchor="w", pady=(0, 6))
+        self.game_lbl.pack(anchor="w", pady=(2, 0))
+        self.meta_lbl = ttk.Label(
+            self,
+            text="Pick a save above or click 'Browse...'",
+            style="CardMuted.TLabel",
+        )
+        self.meta_lbl.pack(anchor="w", pady=(0, 2))
+
+        # Exact file path row (copyable + one-click Explorer reveal)
+        self.path_row = ttk.Frame(self, style="Card.TFrame")
+        self.path_entry = ttk.Entry(
+            self.path_row,
+            textvariable=self.path_var,
+            state="readonly",
+            font=("Consolas", 8),
+        )
+        self.path_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+        ttk.Button(
+            self.path_row,
+            text="Folder",
+            style="Soft.TButton",
+            command=self._open_save_folder,
+        ).pack(side=tk.RIGHT)
 
         # Dreamcast arrival options (shown only when a Dreamcast VMU is loaded)
         self.dc_frame = ttk.Frame(self, style="Card.TFrame")
@@ -369,8 +416,28 @@ class ConsolePane(ttk.Frame):
         game_pick = ttk.Frame(self.dc_frame, style="Card.TFrame")
         game_pick.pack(fill=tk.X, pady=(2, 4))
         ttk.Label(game_pick, text="Dreamcast Game:", style="CardMuted.TLabel").pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Radiobutton(game_pick, text="Sonic Adventure 2", value="sa2", variable=self.dc_game_var, style="Card.TRadiobutton").pack(side=tk.LEFT, padx=(0, 8))
-        ttk.Radiobutton(game_pick, text="Sonic Adventure 1", value="sa1", variable=self.dc_game_var, style="Card.TRadiobutton").pack(side=tk.LEFT)
+        ttk.Radiobutton(
+            game_pick,
+            text="Sonic Adventure 2",
+            value="sa2",
+            variable=self.dc_game_var,
+            style="Card.TRadiobutton",
+        ).pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Radiobutton(
+            game_pick,
+            text="Sonic Adventure 1",
+            value="sa1",
+            variable=self.dc_game_var,
+            style="Card.TRadiobutton",
+        ).pack(side=tk.LEFT)
+
+        # Destination garden picker (shown only for 3-garden SA1/SADX/SA2/SA2B targets)
+        self.garden_frame = ttk.Frame(self, style="Card.TFrame")
+        ttk.Label(self.garden_frame, text="Put incoming Chao in:", style="CardMuted.TLabel").pack(
+            side=tk.LEFT, padx=(0, 6)
+        )
+        self.garden_combo = ttk.Combobox(self.garden_frame, textvariable=self.garden_var, state="readonly")
+        self.garden_combo.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         # Clickable Chao & Slot Roster
         tree_wrap = ttk.Frame(self, style="Card.TFrame")
@@ -380,20 +447,115 @@ class ConsolePane(ttk.Frame):
         self.tree.heading("name", text="Chao / Spot")
         self.tree.heading("info", text="Details")
         self.tree.column("name", width=165, anchor="w")
-        self.tree.column("info", width=115, anchor="w")
+        self.tree.column("info", width=125, anchor="w")
         sb = ttk.Scrollbar(tree_wrap, orient=tk.VERTICAL, command=self.tree.yview)
         self.tree.configure(yscrollcommand=sb.set)
         self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         sb.pack(side=tk.RIGHT, fill=tk.Y)
         self.tree.bind("<<TreeviewSelect>>", self._handle_select)
 
-    def set_recent_files(self, paths: list[str]) -> None:
-        self.recent_combo["values"] = paths
+    def _unique_label(self, base: str, path: Path, used: dict[str, Path]) -> str:
+        label = base
+        if label in used:
+            label = f"{base} [{path.parent.name}]"
+        idx = 2
+        while label in used:
+            label = f"{base} [{path.parent.name} #{idx}]"
+            idx += 1
+        return label
 
-    def _handle_recent(self, _event=None) -> None:
-        val = self.recent_var.get().strip()
-        if val:
-            self._on_recent_selected(Path(val))
+    def _rebuild_save_picker(self) -> None:
+        self._picker_map.clear()
+        labels: list[str] = []
+        seen_resolved: set[Path] = set()
+        label_by_resolved: dict[Path, str] = {}
+
+        # 1. Auto-detected saves first
+        for path, base in self._discovered_items:
+            if not path.is_file():
+                continue
+            rp = path.resolve()
+            if rp in seen_resolved:
+                continue
+            lbl = self._unique_label(base, path, self._picker_map)
+            self._picker_map[lbl] = path
+            label_by_resolved[rp] = lbl
+            seen_resolved.add(rp)
+            labels.append(lbl)
+
+        # 2. Recently opened saves next (deduplicated, skipping missing files)
+        for path in self._recent_paths:
+            if not path.is_file():
+                continue
+            rp = path.resolve()
+            if rp in seen_resolved:
+                continue
+            cached_game = self._friendly_cache.get(rp)
+            base = f"{cached_game} - {path.name}" if cached_game else f"Recent: {path.name} ({path.parent.name})"
+            lbl = self._unique_label(base, path, self._picker_map)
+            self._picker_map[lbl] = path
+            label_by_resolved[rp] = lbl
+            seen_resolved.add(rp)
+            labels.append(lbl)
+
+        # 3. Always keep the currently loaded save accurately represented
+        if self.summary is not None:
+            cur_rp = self.summary.path.resolve()
+            if cur_rp not in label_by_resolved:
+                base = f"{self.summary.friendly_game} - {self.summary.path.name}"
+                lbl = self._unique_label(base, self.summary.path, self._picker_map)
+                self._picker_map[lbl] = self.summary.path
+                label_by_resolved[cur_rp] = lbl
+                labels.append(lbl)
+            self.save_combo["values"] = labels
+            self.save_var.set(label_by_resolved[cur_rp])
+        else:
+            self.save_combo["values"] = labels
+            if labels:
+                self.save_var.set("Pick a save below, or click Browse...")
+            else:
+                self.save_var.set("Click Browse... to open a save")
+
+    def set_discovered_saves(self, saves: list[Any]) -> None:
+        items: list[tuple[Path, str]] = []
+        for s in saves:
+            path = Path(str(getattr(s, "path", "")))
+            friendly = str(getattr(s, "friendly_label", path.name))
+            emu = str(getattr(s, "emulator", ""))
+            label = friendly
+            if emu and emu.lower() not in label.lower():
+                label = f"{label} ({emu})"
+            if path.name.lower() not in label.lower():
+                label = f"{label} - {path.name}"
+            items.append((path, label))
+        self._discovered_items = items
+        self._rebuild_save_picker()
+
+    def _open_save_folder(self) -> None:
+        if self.summary is None:
+            return
+        target = self.summary.path
+        try:
+            if target.exists():
+                subprocess.Popen(["explorer", "/select,", str(target)])
+            elif target.parent.exists():
+                os.startfile(str(target.parent))
+        except Exception:
+            try:
+                if target.parent.exists():
+                    os.startfile(str(target.parent))
+            except Exception:
+                pass
+
+    def set_recent_files(self, paths: list[str]) -> None:
+        self._recent_paths = [Path(p) for p in paths if p and str(p).strip()]
+        self._rebuild_save_picker()
+
+    def _handle_picker_select(self, _event=None) -> None:
+        val = self.save_var.get()
+        path = self._picker_map.get(val)
+        if path is not None:
+            self._on_recent_selected(path)
 
     def _handle_select(self, _event=None) -> None:
         sel = self.tree.selection()
@@ -410,9 +572,15 @@ class ConsolePane(ttk.Frame):
 
     def load_summary(self, summary: SaveSummary) -> None:
         self.summary = summary
-        self.recent_var.set(str(summary.path))
-        self.game_lbl.config(text=summary.friendly_game)
+        self._friendly_cache[summary.path.resolve()] = summary.friendly_game
+        self._rebuild_save_picker()
+        if summary.kind == "gc-gci" or summary.path.suffix.lower() == ".gci":
+            self.game_lbl.config(text=f"[GameCube .gci] {summary.friendly_game}")
+        else:
+            self.game_lbl.config(text=summary.friendly_game)
         self.meta_lbl.config(text=f"{summary.path.name}  |  {summary.subtitle}")
+        self.path_var.set(str(summary.path))
+        self.path_row.pack(fill=tk.X, pady=(0, 6), after=self.meta_lbl)
 
         # Show Dreamcast arrival picker only for Dreamcast VMU images
         if summary.kind == "dc-vmu":
@@ -421,8 +589,16 @@ class ConsolePane(ttk.Frame):
                 self.dc_game_var.set("sa1")
             else:
                 self.dc_game_var.set("sa2")
+            has_garden = summary.has_sa2_alf or summary.has_sa1_alf
+            has_vm = summary.has_sa2_vm or summary.has_sa1_vm
+            if has_garden and not has_vm and (summary.free_blocks or 0) < 128:
+                self.dc_mode_var.set("garden")
+            else:
+                self.dc_mode_var.set("transporter")
         else:
             self.dc_frame.pack_forget()
+
+        self._refresh_garden_picker()
 
         self.tree.delete(*self.tree.get_children())
         self._slots_by_iid.clear()
@@ -433,11 +609,17 @@ class ConsolePane(ttk.Frame):
             iid = f"slot_{idx}"
             if slot.chao is not None:
                 c = slot.chao
-                top_lv = max(c.swim_level, c.fly_level, c.run_level, c.power_level, c.stamina_level) + 1
-                info = f"{c.type_name()} (Top Lv{top_lv:02d})"
+                if c.is_egg:
+                    label = f"[Egg] {slot.label}"
+                    info = c.display_name()
+                else:
+                    label = slot.label
+                    top_lv = min(99, max(c.swim_level, c.fly_level, c.run_level, c.power_level, c.stamina_level) + 1)
+                    info = f"{c.type_name()} (Top Lv{top_lv:02d})"
             else:
+                label = slot.label
                 info = "Empty Spot"
-            self.tree.insert("", tk.END, iid=iid, values=(slot.label, info))
+            self.tree.insert("", tk.END, iid=iid, values=(label, info))
             self._slots_by_iid[iid] = slot
             if first_iid is None:
                 first_iid = iid
@@ -450,6 +632,62 @@ class ConsolePane(ttk.Frame):
             self.tree.focus(pick)
             self._on_slot_selected(self._slots_by_iid[pick])
 
+    def _active_garden_target(self) -> str | None:
+        if self.summary is None:
+            return None
+        kind = self.summary.kind
+        if kind in ("pc-sadx", "pc-sa2"):
+            return kind
+        if kind == "gc-gci":
+            for s in self.summary.slots:
+                if s.container in ("gc-sa2b", "gc-sadx"):
+                    return s.container
+            return "gc-sa2b"
+        if kind == "dc-vmu":
+            if self.dc_mode_var.get() == "transporter":
+                return None
+            return "dc-sa2-alf" if self.dc_game_var.get() == "sa2" else "dc-sa1-alf"
+        if kind in ("dc-dci", "dc-vms"):
+            for s in self.summary.slots:
+                if s.container in ("dc-sa2-alf", "dc-sa1-alf"):
+                    return s.container
+        return None
+
+    def _refresh_garden_picker(self) -> None:
+        target = self._active_garden_target()
+        options = garden_options_for_target(target) if target else []
+        if not target or not options or self.summary is None:
+            self._garden_map.clear()
+            self.garden_var.set("")
+            self.garden_frame.pack_forget()
+            return
+
+        starter = starter_garden_for_target(target)
+        unlocked = self.summary.unlocked_gardens
+        self._garden_map.clear()
+        labels: list[str] = []
+        default_label = ""
+        for gid, name in options:
+            if gid == starter:
+                label = f"{name} (Starter)"
+                default_label = label
+            elif unlocked is not None and gid not in unlocked:
+                label = f"{name} (Not Unlocked Yet)"
+            else:
+                label = name
+            self._garden_map[label] = gid
+            labels.append(label)
+
+        self.garden_combo["values"] = labels
+        self.garden_var.set(default_label or labels[0])
+        self.garden_frame.pack(fill=tk.X, pady=(0, 6), before=self.tree.master)
+
+    def selected_dest_garden(self) -> int | None:
+        """Return the user-selected destination garden ID, or None if not applicable."""
+        if not self._garden_map:
+            return None
+        return self._garden_map.get(self.garden_var.get())
+
     def resolve_target_mode(self) -> tuple[str, int | None]:
         """Determine the transfer target code and optional slot index when receiving a Chao."""
         if self.summary is None:
@@ -461,11 +699,18 @@ class ConsolePane(ttk.Frame):
             return "gba", None
         if kind == "ngpc":
             return "ngpc", None
+        if kind == "pc-sa2":
+            return "pc-sa2", (slot.slot_index if slot is not None else None)
+        if kind == "pc-sadx":
+            return "pc-sadx", (slot.slot_index if slot is not None else None)
+        if kind == "gc-gci":
+            if slot is not None and slot.container in ("gc-sa2b", "gc-sadx"):
+                return slot.container, slot.slot_index
+            return "gc-sa2b", (slot.slot_index if slot is not None else None)
         if kind == "dc-vmu":
             game = self.dc_game_var.get()
             if self.dc_mode_var.get() == "transporter":
                 return ("dc-sa2-vm" if game == "sa2" else "dc-sa1-vm"), None
-            # Direct garden mode
             target = "dc-sa2-alf" if game == "sa2" else "dc-sa1-alf"
             if slot is not None and slot.container == target:
                 return target, slot.slot_index

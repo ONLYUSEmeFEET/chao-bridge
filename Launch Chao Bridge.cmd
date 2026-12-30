@@ -1,3 +1,7 @@
 @echo off
 cd /d "%~dp0"
-start "" pythonw "%~dp0ChaoBridge.pyw"
+if exist "ChaoBridge.exe" (
+    start "" "ChaoBridge.exe"
+) else (
+    start "" pythonw "ChaoBridge.pyw"
+)

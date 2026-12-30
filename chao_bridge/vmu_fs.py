@@ -282,6 +282,110 @@ class VmuImage:
         self.buf[off : off + 32] = b"\x00" * 32
         return True
 
+    def _trace_chain(self, entry: VmuDirEntry) -> list[int]:
+        """Return the ordered list of user blocks belonging to a directory entry."""
+        chain: list[int] = []
+        cur = entry.first_block
+        visited: set[int] = set()
+        while cur != FAT_EOF and len(chain) < entry.block_count:
+            if cur >= VMU_USER_BLOCKS or cur in visited:
+                raise ValueError(
+                    f"Corrupt FAT chain in VMU for {entry.filename!r} at block {cur}."
+                )
+            visited.add(cur)
+            chain.append(cur)
+            cur = self._fat_get(cur)
+        return chain
+
+    def _make_room_for_game(self, needed: int, filename: str) -> None:
+        """Relocate conflicting DATA files into upper blocks (needed..199) if they fit."""
+        entries = self.list_entries()
+        chains = {id(e): self._trace_chain(e) for e in entries}
+        owned_blocks = {b for ch in chains.values() for b in ch}
+        orphaned_low = [
+            b for b in range(needed) if self._fat_get(b) != FAT_FREE and b not in owned_blocks
+        ]
+        conflicting = [e for e in entries if any(b < needed for b in chains[id(e)])]
+
+        total_other_used = sum(
+            1 for b in range(VMU_USER_BLOCKS) if self._fat_get(b) != FAT_FREE
+        )
+        max_other = VMU_USER_BLOCKS - needed
+        conflicting_block_set = {b for e in conflicting for b in chains[id(e)]}
+        kept_upper_used = sum(
+            1
+            for b in range(needed, VMU_USER_BLOCKS)
+            if self._fat_get(b) != FAT_FREE and b not in conflicting_block_set
+        )
+        avail_upper = max_other - kept_upper_used
+        conflicting_needed = sum(len(chains[id(e)]) for e in conflicting)
+
+        if orphaned_low:
+            sample = ", ".join(str(b) for b in orphaned_low[:5])
+            raise ValueError(
+                f"Cannot place the {needed}-block Chao Transporter file ({filename.strip()}) "
+                f"at block 0 because block(s) {sample} are marked occupied in the VMU FAT "
+                "without an active directory entry.\n\n"
+                "How to fix:\n"
+                "1. Switch the Dreamcast option to 'Put Directly in Garden' to edit your existing "
+                "Chao Garden save in-place, OR\n"
+                "2. Click '+ Blank VMU' to create a separate Dreamcast memory card "
+                "(for example Port A Slot 2 in Flycast) just for the Chao Transporter."
+            )
+
+        if conflicting_needed > avail_upper:
+            free_now = self.free_blocks()
+            raise ValueError(
+                f"This Dreamcast VMU does not have enough room for the {needed}-block "
+                f"Chao Transporter file ({filename.strip()}).\n"
+                f"A Dreamcast VMU has {VMU_USER_BLOCKS} blocks total, and a {needed}-block GAME file "
+                f"must sit in blocks 0-{needed - 1}, leaving at most {max_other} blocks for other saves. "
+                f"This card currently uses {total_other_used} blocks for other saves ({free_now} free).\n\n"
+                "How to fix:\n"
+                "1. Switch the Dreamcast option to 'Put Directly in Garden' to edit your existing "
+                "Chao Garden save in-place without needing 128 extra blocks, OR\n"
+                "2. Click '+ Blank VMU' to create a separate Dreamcast memory card "
+                "(for example Port A Slot 2 in Flycast) just for the Chao Transporter."
+            )
+
+        # 1. Read all conflicting file payloads before freeing any blocks.
+        saved = [(e, chains[id(e)], self.extract_file(e.filename)) for e in conflicting]
+
+        # 2. Free all old chains for conflicting DATA entries.
+        for _e, old_chain, _payload in saved:
+            for b in old_chain:
+                self._fat_set(b, FAT_FREE)
+
+        # 3. Allocate upper blocks descending from 199 down to needed.
+        free_upper = [
+            b for b in range(VMU_USER_BLOCKS - 1, needed - 1, -1) if self._fat_get(b) == FAT_FREE
+        ]
+        cursor = 0
+        for e, old_chain, payload in saved:
+            n = len(old_chain)
+            new_alloc = free_upper[cursor : cursor + n]
+            cursor += n
+            for idx, blk in enumerate(new_alloc):
+                chunk = payload[idx * VMU_BLOCK_SIZE : (idx + 1) * VMU_BLOCK_SIZE]
+                self.buf[blk * VMU_BLOCK_SIZE : (blk + 1) * VMU_BLOCK_SIZE] = chunk
+                nxt = new_alloc[idx + 1] if idx + 1 < len(new_alloc) else FAT_EOF
+                self._fat_set(blk, nxt)
+            # Update only first_block in the 32-byte directory entry.
+            doff = e.dir_block * VMU_BLOCK_SIZE + e.dir_slot * 32
+            struct.pack_into("<H", self.buf, doff + 2, new_alloc[0])
+
+        # 4. Verify every relocated file reads back byte-for-byte identically.
+        for e, _old_chain, payload in saved:
+            if self.extract_file(e.filename) != payload:
+                raise ValueError(
+                    f"Relocation verification failed for VMU file {e.filename!r}."
+                )
+        for b in range(needed):
+            if self._fat_get(b) != FAT_FREE:
+                raise ValueError(
+                    f"Block {b} is still occupied after relocating DATA files."
+                )
+
     def inject_file(
         self,
         filename: str,
@@ -298,94 +402,96 @@ class VmuImage:
         if now is None:
             now = datetime.datetime.now()
 
-        existing = self.find_entry(filename)
-        if existing is not None:
-            if not overwrite:
-                raise FileExistsError(f"VMU file {filename!r} already exists.")
-            self.delete_file(filename)
+        orig_buf = bytes(self.buf)
+        try:
+            existing = self.find_entry(filename)
+            if existing is not None:
+                if not overwrite:
+                    raise FileExistsError(f"VMU file {filename!r} already exists.")
+                self.delete_file(filename)
 
-        if is_game:
-            # Only one GAME file may occupy block 0 on a VMU
-            for e in self.list_entries():
-                if e.is_game:
-                    if not overwrite:
-                        raise FileExistsError(f"VMU already contains a GAME file ({e.filename!r}).")
-                    self.delete_file(e.filename)
+            if is_game:
+                # Only one GAME file may occupy block 0 on a VMU
+                for e in self.list_entries():
+                    if e.is_game:
+                        if not overwrite:
+                            raise FileExistsError(f"VMU already contains a GAME file ({e.filename!r}).")
+                        self.delete_file(e.filename)
 
-        rem = len(vms_bytes) % VMU_BLOCK_SIZE
-        padded = vms_bytes + (b"\x00" * (VMU_BLOCK_SIZE - rem) if rem else b"")
-        needed = len(padded) // VMU_BLOCK_SIZE
+            rem = len(vms_bytes) % VMU_BLOCK_SIZE
+            padded = vms_bytes + (b"\x00" * (VMU_BLOCK_SIZE - rem) if rem else b"")
+            needed = len(padded) // VMU_BLOCK_SIZE
 
-        if is_game:
-            # GAME files must occupy contiguous blocks 0..needed-1
-            if needed > VMU_USER_BLOCKS:
-                raise ValueError(f"GAME file requires {needed} blocks (max {VMU_USER_BLOCKS}).")
-            for b in range(needed):
-                if self._fat_get(b) != FAT_FREE:
-                    raise ValueError(
-                        f"Block {b} is occupied by another file; cannot place {needed}-block GAME file at block 0."
-                    )
-            alloc = list(range(needed))
-        else:
-            free = [b for b in range(VMU_USER_BLOCKS - 1, -1, -1) if self._fat_get(b) == FAT_FREE]
-            if len(free) < needed:
-                raise ValueError(f"Not enough free VMU blocks: need {needed}, have {len(free)}.")
-            alloc = free[:needed]
+            if is_game:
+                # GAME files must occupy contiguous blocks 0..needed-1
+                if needed > VMU_USER_BLOCKS:
+                    raise ValueError(f"GAME file requires {needed} blocks (max {VMU_USER_BLOCKS}).")
+                if any(self._fat_get(b) != FAT_FREE for b in range(needed)):
+                    self._make_room_for_game(needed, filename)
+                alloc = list(range(needed))
+            else:
+                free = [b for b in range(VMU_USER_BLOCKS - 1, -1, -1) if self._fat_get(b) == FAT_FREE]
+                if len(free) < needed:
+                    raise ValueError(f"Not enough free VMU blocks: need {needed}, have {len(free)}.")
+                alloc = free[:needed]
 
-        # Find first empty directory slot
-        dir_target: tuple[int, int] | None = None
-        for blk in range(VMU_DIR_START_BLOCK, VMU_DIR_START_BLOCK - VMU_DIR_BLOCK_COUNT, -1):
-            base = blk * VMU_BLOCK_SIZE
-            for slot in range(16):
-                if self.buf[base + slot * 32] == FILE_TYPE_NONE:
-                    dir_target = (blk, slot)
+            # Find first empty directory slot
+            dir_target: tuple[int, int] | None = None
+            for blk in range(VMU_DIR_START_BLOCK, VMU_DIR_START_BLOCK - VMU_DIR_BLOCK_COUNT, -1):
+                base = blk * VMU_BLOCK_SIZE
+                for slot in range(16):
+                    if self.buf[base + slot * 32] == FILE_TYPE_NONE:
+                        dir_target = (blk, slot)
+                        break
+                if dir_target is not None:
                     break
-            if dir_target is not None:
-                break
-        if dir_target is None:
-            raise ValueError("VMU directory is full (208 entries).")
+            if dir_target is None:
+                raise ValueError("VMU directory is full (208 entries).")
 
-        # Write payload blocks and FAT chain
-        for idx, blk in enumerate(alloc):
-            chunk = padded[idx * VMU_BLOCK_SIZE : (idx + 1) * VMU_BLOCK_SIZE]
-            self.buf[blk * VMU_BLOCK_SIZE : (blk + 1) * VMU_BLOCK_SIZE] = chunk
-            nxt = alloc[idx + 1] if idx + 1 < len(alloc) else FAT_EOF
-            self._fat_set(blk, nxt)
+            # Write payload blocks and FAT chain
+            for idx, blk in enumerate(alloc):
+                chunk = padded[idx * VMU_BLOCK_SIZE : (idx + 1) * VMU_BLOCK_SIZE]
+                self.buf[blk * VMU_BLOCK_SIZE : (blk + 1) * VMU_BLOCK_SIZE] = chunk
+                nxt = alloc[idx + 1] if idx + 1 < len(alloc) else FAT_EOF
+                self._fat_set(blk, nxt)
 
-        # Write 32-byte directory entry
-        fname12 = filename.encode("ascii", errors="replace").ljust(12, b" ")[:12]
-        ts = bytes(
-            [
-                _to_bcd(now.year // 100),
-                _to_bcd(now.year % 100),
-                _to_bcd(now.month),
-                _to_bcd(now.day),
-                _to_bcd(now.hour),
-                _to_bcd(now.minute),
-                _to_bcd(now.second),
-                now.weekday(),
-            ]
-        )
-        entry_bytes = bytearray(32)
-        entry_bytes[0] = FILE_TYPE_GAME if is_game else FILE_TYPE_DATA
-        entry_bytes[1] = 0x00
-        struct.pack_into("<H", entry_bytes, 2, alloc[0])
-        entry_bytes[4:16] = fname12
-        entry_bytes[16:24] = ts
-        struct.pack_into("<HH", entry_bytes, 0x18, needed, 1 if is_game else 0)
+            # Write 32-byte directory entry
+            fname12 = filename.encode("ascii", errors="replace").ljust(12, b" ")[:12]
+            ts = bytes(
+                [
+                    _to_bcd(now.year // 100),
+                    _to_bcd(now.year % 100),
+                    _to_bcd(now.month),
+                    _to_bcd(now.day),
+                    _to_bcd(now.hour),
+                    _to_bcd(now.minute),
+                    _to_bcd(now.second),
+                    now.weekday(),
+                ]
+            )
+            entry_bytes = bytearray(32)
+            entry_bytes[0] = FILE_TYPE_GAME if is_game else FILE_TYPE_DATA
+            entry_bytes[1] = 0x00
+            struct.pack_into("<H", entry_bytes, 2, alloc[0])
+            entry_bytes[4:16] = fname12
+            entry_bytes[16:24] = ts
+            struct.pack_into("<HH", entry_bytes, 0x18, needed, 1 if is_game else 0)
 
-        dblk, dslot = dir_target
-        doff = dblk * VMU_BLOCK_SIZE + dslot * 32
-        self.buf[doff : doff + 32] = entry_bytes
+            dblk, dslot = dir_target
+            doff = dblk * VMU_BLOCK_SIZE + dslot * 32
+            self.buf[doff : doff + 32] = entry_bytes
 
-        return VmuDirEntry(
-            file_type=entry_bytes[0],
-            copy_protect=0,
-            first_block=alloc[0],
-            filename=fname12.decode("ascii"),
-            timestamp_bcd=ts,
-            block_count=needed,
-            header_offset=1 if is_game else 0,
-            dir_block=dblk,
-            dir_slot=dslot,
-        )
+            return VmuDirEntry(
+                file_type=entry_bytes[0],
+                copy_protect=0,
+                first_block=alloc[0],
+                filename=fname12.decode("ascii"),
+                timestamp_bcd=ts,
+                block_count=needed,
+                header_offset=1 if is_game else 0,
+                dir_block=dblk,
+                dir_slot=dslot,
+            )
+        except Exception:
+            self.buf[:] = orig_buf
+            raise
